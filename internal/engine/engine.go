@@ -281,6 +281,13 @@ func statRealSource(presetName, entryID, source string) (os.FileInfo, error) {
 			nil,
 		)
 	}
+	if rp, rpErr := isReparsePoint(source); rpErr == nil && rp {
+		return nil, exitcode.SourceErr(
+			"SOURCE_INVALID",
+			fmt.Sprintf("预设 %q 条目 %q 指向目录联接或重解析点（拒绝跟随）：%s", presetName, entryID, source),
+			nil,
+		)
+	}
 	return lstat, nil
 }
 
@@ -376,6 +383,9 @@ func (b *planBuilder) visitDirNode(
 	if d.Type()&os.ModeSymlink != 0 {
 		return exitcode.SourceErr("SOURCE_INVALID", fmt.Sprintf("源模板目录包含符号链接（安全起见拒绝跟随，请显式排除或使用真实文件）：%s", curPath), nil)
 	}
+	if rp, rpErr := isReparsePoint(curPath); rpErr == nil && rp {
+		return exitcode.SourceErr("SOURCE_INVALID", fmt.Sprintf("源模板目录包含目录联接或重解析点（拒绝跟随）：%s", curPath), nil)
+	}
 
 	mappedRel := relSlash
 	if destBase != "." {
@@ -444,10 +454,15 @@ func (b *planBuilder) finalizePlan(root model.Preset, resolvedNames []string, po
 func inspectTargetConflicts(plan *MaterializePlan) error {
 	var typeConflicts []string
 	var fileConflicts []string
+	var writeBlockers []string
 
 	for _, d := range plan.Dirs {
 		info, err := os.Lstat(d.TargetPath)
 		if err == nil {
+			if rp, _ := isReparsePoint(d.TargetPath); rp || info.Mode()&os.ModeSymlink != 0 {
+				typeConflicts = append(typeConflicts, fmt.Sprintf("%s（目标为符号链接或目录联接，禁止穿越写入）", d.RelPath))
+				continue
+			}
 			if !info.IsDir() {
 				typeConflicts = append(typeConflicts, fmt.Sprintf("%s（目标已存在同名文件，无法建目录）", d.RelPath))
 			}
@@ -468,6 +483,10 @@ func inspectTargetConflicts(plan *MaterializePlan) error {
 			}
 			return exitcode.InternalErr(fmt.Sprintf("检查目标文件 %s 失败：%v", f.TargetPath, err), err)
 		}
+		if rp, _ := isReparsePoint(f.TargetPath); rp || info.Mode()&os.ModeSymlink != 0 {
+			typeConflicts = append(typeConflicts, fmt.Sprintf("%s（目标为符号链接或重解析点，禁止覆写）", f.RelPath))
+			continue
+		}
 		if info.IsDir() {
 			typeConflicts = append(typeConflicts, fmt.Sprintf("%s（目标已存在同名目录，无法写文件）", f.RelPath))
 			continue
@@ -479,6 +498,10 @@ func inspectTargetConflicts(plan *MaterializePlan) error {
 			f.Action = ActionSkip
 			plan.SkipCount++
 		case model.ConflictOverwrite:
+			if wErr := checkTargetOverwriteWritable(f.TargetPath); wErr != nil {
+				writeBlockers = append(writeBlockers, fmt.Sprintf("%s（%v）", f.RelPath, wErr))
+				continue
+			}
 			f.Action = ActionOverwrite
 			plan.OverwriteCount++
 			plan.WriteBytes += f.SizeBytes
@@ -491,6 +514,13 @@ func inspectTargetConflicts(plan *MaterializePlan) error {
 			fmt.Sprintf("预检失败：目标目录存在 %d 处文件/目录类型冲突（已中止，零改动）：%s",
 				len(typeConflicts), strings.Join(typeConflicts, "; ")),
 		).WithDetail("typeConflicts", typeConflicts)
+	}
+	if len(writeBlockers) > 0 {
+		return exitcode.ConflictErr(
+			"TARGET_CONFLICT",
+			fmt.Sprintf("预检失败：目标目录有 %d 个文件只读或被占用，无法安全覆写（已中止，零改动）：%s",
+				len(writeBlockers), strings.Join(writeBlockers, "; ")),
+		).WithDetail("writeBlockers", writeBlockers)
 	}
 	if len(fileConflicts) > 0 {
 		return exitcode.ConflictErr(
@@ -638,20 +668,50 @@ func writeOverwriteAtomic(srcPath, dstPath string) (int64, error) {
 	return n, nil
 }
 
+// ValidatePresets inspects each preset and reports all broken/invalid entries without short-circuiting.
 func ValidatePresets(presets map[string]model.Preset, cfg model.Config, names []string) []ValidationIssue {
 	sorted := append([]string(nil), names...)
 	sort.Strings(sorted)
 	var issues []ValidationIssue
 	for _, name := range sorted {
-		_, err := Plan(presets, cfg, name, "", model.ConflictFail)
-		if err != nil {
-			appErr := exitcode.FromError(err)
-			issues = append(issues, ValidationIssue{
-				Preset:  name,
-				Code:    appErr.Code,
-				Message: appErr.Message,
-			})
+		issues = append(issues, validateSinglePresetAll(presets, cfg, name)...)
+	}
+	return issues
+}
+
+func validateSinglePresetAll(presets map[string]model.Preset, cfg model.Config, rootName string) []ValidationIssue {
+	ordered, err := expandPresetsDFS(presets, rootName)
+	if err != nil {
+		appErr := exitcode.FromError(err)
+		return []ValidationIssue{{Preset: rootName, Code: appErr.Code, Message: appErr.Message}}
+	}
+
+	b := &planBuilder{
+		cfg:        cfg,
+		filesByKey: make(map[string]PlannedFile),
+		dirsByKey:  make(map[string]PlannedDir),
+	}
+	var issues []ValidationIssue
+	totalEntries := 0
+	for _, p := range ordered {
+		for idx, ent := range p.Entries {
+			totalEntries++
+			if entErr := b.collectEntry(p.Name, idx, ent); entErr != nil {
+				appErr := exitcode.FromError(entErr)
+				issues = append(issues, ValidationIssue{
+					Preset:  rootName,
+					Code:    appErr.Code,
+					Message: appErr.Message,
+				})
+			}
 		}
+	}
+	if totalEntries == 0 || (len(issues) == 0 && len(b.filesByKey) == 0 && len(b.dirsByKey) == 0) {
+		issues = append(issues, ValidationIssue{
+			Preset:  rootName,
+			Code:    "VALIDATION_FAILED",
+			Message: fmt.Sprintf("预设 %q 展开后没有任何待生成的目录或文件", rootName),
+		})
 	}
 	return issues
 }
@@ -700,6 +760,9 @@ func expandPresetsDFS(presets map[string]model.Preset, rootName string) ([]model
 func validateTargetRoot(absTarget string) error {
 	info, err := os.Lstat(absTarget)
 	if err == nil {
+		if rp, _ := isReparsePoint(absTarget); rp || info.Mode()&os.ModeSymlink != 0 {
+			return exitcode.ValidationCode("TARGET_INVALID", fmt.Sprintf("目标路径不能为符号链接或目录联接：%s", absTarget))
+		}
 		if !info.IsDir() {
 			return exitcode.ValidationCode("TARGET_INVALID", fmt.Sprintf("目标路径已存在且不是目录：%s", absTarget))
 		}
@@ -748,6 +811,20 @@ func buildExcludePatterns(cfg model.Config, ent model.SourceEntry) []string {
 }
 
 func matchesExclude(relSlash, baseName string, patterns []string) bool {
+	if runtime.GOOS == "windows" {
+		baseLower := strings.ToLower(baseName)
+		relLower := strings.ToLower(relSlash)
+		for _, pat := range patterns {
+			patLower := strings.ToLower(pat)
+			if ok, _ := path.Match(patLower, baseLower); ok {
+				return true
+			}
+			if ok, _ := path.Match(patLower, relLower); ok {
+				return true
+			}
+		}
+		return false
+	}
 	for _, pat := range patterns {
 		if ok, _ := path.Match(pat, baseName); ok {
 			return true
@@ -764,27 +841,6 @@ func relKey(rel string) string {
 		return strings.ToLower(rel)
 	}
 	return rel
-}
-
-func canonicalizePath(p string) string {
-	cleaned := filepath.Clean(p)
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
-		return filepath.Clean(resolved)
-	}
-	var suffix []string
-	cur := cleaned
-	for {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := append([]string{resolved}, suffix...)
-			return filepath.Clean(filepath.Join(parts...))
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return cleaned
-		}
-		suffix = append([]string{filepath.Base(cur)}, suffix...)
-		cur = parent
-	}
 }
 
 func pathsEqual(a, b string) bool {

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"eucli-tpl/internal/exitcode"
 	"eucli-tpl/internal/model"
@@ -145,9 +146,22 @@ func WriteFileAtomic(targetPath string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return exitcode.InternalErr(fmt.Sprintf("关闭临时文件失败：%v", err), err)
 	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
+	if err := replaceWithRetry(tmpPath, targetPath); err != nil {
 		return exitcode.InternalErr(fmt.Sprintf("原子替换文件 %s 失败：%v", targetPath, err), err)
 	}
 	cleanup = false
 	return nil
+}
+
+func replaceWithRetry(tmpPath, targetPath string) error {
+	var err error
+	for attempt := 0; attempt < 6; attempt++ {
+		err = os.Rename(tmpPath, targetPath)
+		if err == nil {
+			return nil
+		}
+		timer := time.NewTimer(time.Duration(5*(attempt+1)) * time.Millisecond)
+		<-timer.C
+	}
+	return err
 }

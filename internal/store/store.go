@@ -49,8 +49,8 @@ func readJSONStrict(path string, dst any) (bool, error) {
 		}
 		return false, exitcode.ConfigErr("CONFIG_INVALID", fmt.Sprintf("读取状态文件失败（%s）：%v", path, err), err)
 	}
-	if err := json.Unmarshal(raw, dst); err != nil {
-		return true, exitcode.ConfigErr("CONFIG_INVALID", fmt.Sprintf("状态文件 JSON 损坏（%s）：%v", path, err), err)
+	if err := model.DecodeStrictJSON(raw, dst); err != nil {
+		return true, exitcode.ConfigErr("CONFIG_INVALID", fmt.Sprintf("状态文件格式非法或损坏（%s）：%v", path, err), err)
 	}
 	return true, nil
 }
@@ -61,6 +61,13 @@ func marshalIndented(v any) ([]byte, error) {
 		return nil, exitcode.InternalErr(fmt.Sprintf("序列化状态数据失败：%v", err), err)
 	}
 	return append(b, '\n'), nil
+}
+
+func checkSchemaVersion(path string, ver int) error {
+	if ver != 0 && ver != model.SchemaVersion {
+		return exitcode.ConfigErr("CONFIG_INVALID", fmt.Sprintf("状态文件 %s 的 schemaVersion=%d 不受支持（期望 %d）", path, ver, model.SchemaVersion), nil)
+	}
+	return nil
 }
 
 // --- Config ---
@@ -84,40 +91,51 @@ func (s *Store) LoadConfig() (model.Config, error) {
 }
 
 func (s *Store) SaveConfig(next model.Config, expectedVersion *int64, dryRun bool) (model.Config, error) {
-	cur, err := s.LoadConfig()
-	if err != nil {
-		return model.Config{}, err
+	var saved model.Config
+	execTx := func() error {
+		cur, err := s.LoadConfig()
+		if err != nil {
+			return err
+		}
+		if expectedVersion != nil && cur.Version != *expectedVersion {
+			return exitcode.ConflictErr(
+				"VERSION_CONFLICT",
+				fmt.Sprintf("配置版本冲突：期望版本 %d，当前版本 %d", *expectedVersion, cur.Version),
+			).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", cur.Version)
+		}
+		next.SchemaVersion = model.SchemaVersion
+		if next.DefaultExcludes == nil {
+			next.DefaultExcludes = []string{}
+		}
+		if err := next.Validate(); err != nil {
+			return err
+		}
+		next.Version = cur.Version + 1
+		next.UpdatedAt = nowRFC3339()
+
+		if !dryRun {
+			raw, err := marshalIndented(next)
+			if err != nil {
+				return err
+			}
+			if err := datadir.WriteFileAtomic(s.configPath(), raw); err != nil {
+				return err
+			}
+		}
+		saved = next
+		return nil
 	}
-	if expectedVersion != nil && cur.Version != *expectedVersion {
-		return model.Config{}, exitcode.ConflictErr(
-			"VERSION_CONFLICT",
-			fmt.Sprintf("配置版本冲突：期望版本 %d，当前版本 %d", *expectedVersion, cur.Version),
-		).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", cur.Version)
-	}
-	next.SchemaVersion = model.SchemaVersion
-	if next.DefaultExcludes == nil {
-		next.DefaultExcludes = []string{}
-	}
-	if err := next.Validate(); err != nil {
-		return model.Config{}, err
-	}
-	next.Version = cur.Version + 1
-	next.UpdatedAt = nowRFC3339()
 
 	if dryRun {
-		return next, nil
+		if err := execTx(); err != nil {
+			return model.Config{}, err
+		}
+		return saved, nil
 	}
-	if err := s.Dir.EnsureDir(); err != nil {
+	if err := s.Dir.WithWriteLock(execTx); err != nil {
 		return model.Config{}, err
 	}
-	raw, err := marshalIndented(next)
-	if err != nil {
-		return model.Config{}, err
-	}
-	if err := datadir.WriteFileAtomic(s.configPath(), raw); err != nil {
-		return model.Config{}, err
-	}
-	return next, nil
+	return saved, nil
 }
 
 func (s *Store) ResetConfig(expectedVersion *int64, dryRun bool) (model.Config, error) {
@@ -137,6 +155,9 @@ func (s *Store) loadPresetsFile() (presetsFile, error) {
 	}
 	if !exists {
 		return pf, nil
+	}
+	if err := checkSchemaVersion(s.presetsPath(), pf.SchemaVersion); err != nil {
+		return presetsFile{}, err
 	}
 	if pf.Items == nil {
 		pf.Items = make(map[string]model.Preset)
@@ -174,96 +195,188 @@ func (s *Store) GetPreset(name string) (model.Preset, error) {
 }
 
 func (s *Store) SetPreset(p model.Preset, expectedVersion *int64, dryRun bool) (model.Preset, bool, error) {
+	p.Tags = model.DeduplicateStrings(p.Tags)
 	if err := p.Validate(); err != nil {
 		return model.Preset{}, false, err
 	}
-	pf, err := s.loadPresetsFile()
-	if err != nil {
-		return model.Preset{}, false, err
+	var saved model.Preset
+	var created bool
+
+	execTx := func() error {
+		pf, err := s.loadPresetsFile()
+		if err != nil {
+			return err
+		}
+		existing, existed := pf.Items[p.Name]
+		var curVer int64
+		if existed {
+			curVer = existing.Version
+		}
+		if expectedVersion != nil && curVer != *expectedVersion {
+			return exitcode.ConflictErr(
+				"VERSION_CONFLICT",
+				fmt.Sprintf("预设 %q 版本冲突：期望版本 %d，当前版本 %d", p.Name, *expectedVersion, curVer),
+			).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", curVer)
+		}
+		p.Version = curVer + 1
+		p.UpdatedAt = nowRFC3339()
+
+		if !dryRun {
+			pf.SchemaVersion = model.SchemaVersion
+			pf.Items[p.Name] = p
+			pf.Version++
+			pf.UpdatedAt = p.UpdatedAt
+			raw, err := marshalIndented(pf)
+			if err != nil {
+				return err
+			}
+			if err := datadir.WriteFileAtomic(s.presetsPath(), raw); err != nil {
+				return err
+			}
+		}
+		saved = p
+		created = !existed
+		return nil
 	}
-	existing, existed := pf.Items[p.Name]
-	var curVer int64
-	if existed {
-		curVer = existing.Version
-	}
-	if expectedVersion != nil && curVer != *expectedVersion {
-		return model.Preset{}, false, exitcode.ConflictErr(
-			"VERSION_CONFLICT",
-			fmt.Sprintf("预设 %q 版本冲突：期望版本 %d，当前版本 %d", p.Name, *expectedVersion, curVer),
-		).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", curVer)
-	}
-	p.Version = curVer + 1
-	p.UpdatedAt = nowRFC3339()
 
 	if dryRun {
-		return p, !existed, nil
+		if err := execTx(); err != nil {
+			return model.Preset{}, false, err
+		}
+		return saved, created, nil
 	}
-	if err := s.Dir.EnsureDir(); err != nil {
+	if err := s.Dir.WithWriteLock(execTx); err != nil {
 		return model.Preset{}, false, err
 	}
-	pf.Items[p.Name] = p
-	pf.Version++
-	pf.UpdatedAt = p.UpdatedAt
-	raw, err := marshalIndented(pf)
-	if err != nil {
-		return model.Preset{}, false, err
+	return saved, created, nil
+}
+
+func (s *Store) PatchPreset(name string, expectedVersion *int64, dryRun bool, mutator func(cur *model.Preset) error) (model.Preset, error) {
+	var saved model.Preset
+	execTx := func() error {
+		pf, err := s.loadPresetsFile()
+		if err != nil {
+			return err
+		}
+		existing, ok := pf.Items[name]
+		if !ok {
+			return exitcode.NotFoundErr("PRESET_NOT_FOUND", fmt.Sprintf("预设 %q 不存在", name))
+		}
+		if expectedVersion != nil && existing.Version != *expectedVersion {
+			return exitcode.ConflictErr(
+				"VERSION_CONFLICT",
+				fmt.Sprintf("预设 %q 版本冲突：期望版本 %d，当前版本 %d", name, *expectedVersion, existing.Version),
+			).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", existing.Version)
+		}
+		next := existing
+		if err := mutator(&next); err != nil {
+			return err
+		}
+		next.Name = name
+		next.Tags = model.DeduplicateStrings(next.Tags)
+		if err := next.Validate(); err != nil {
+			return err
+		}
+		next.Version = existing.Version + 1
+		next.UpdatedAt = nowRFC3339()
+
+		if !dryRun {
+			pf.SchemaVersion = model.SchemaVersion
+			pf.Items[name] = next
+			pf.Version++
+			pf.UpdatedAt = next.UpdatedAt
+			raw, err := marshalIndented(pf)
+			if err != nil {
+				return err
+			}
+			if err := datadir.WriteFileAtomic(s.presetsPath(), raw); err != nil {
+				return err
+			}
+		}
+		saved = next
+		return nil
 	}
-	if err := datadir.WriteFileAtomic(s.presetsPath(), raw); err != nil {
-		return model.Preset{}, false, err
+
+	if dryRun {
+		if err := execTx(); err != nil {
+			return model.Preset{}, err
+		}
+		return saved, nil
 	}
-	return p, !existed, nil
+	if err := s.Dir.WithWriteLock(execTx); err != nil {
+		return model.Preset{}, err
+	}
+	return saved, nil
+}
+
+func (s *Store) withWriteTx(dryRun bool, tx func() error) error {
+	if dryRun {
+		return tx()
+	}
+	return s.Dir.WithWriteLock(tx)
+}
+
+func findPresetRefs(presets map[string]model.Preset, targetName string) []string {
+	var refs []string
+	for otherName, other := range presets {
+		if otherName == targetName {
+			continue
+		}
+		for _, inc := range other.Includes {
+			if inc == targetName {
+				refs = append(refs, otherName)
+				break
+			}
+		}
+	}
+	sort.Strings(refs)
+	return refs
 }
 
 func (s *Store) RemovePreset(name string, expectedVersion *int64, force, dryRun bool) (model.Preset, error) {
-	pf, err := s.loadPresetsFile()
+	var removed model.Preset
+	err := s.withWriteTx(dryRun, func() error {
+		pf, err := s.loadPresetsFile()
+		if err != nil {
+			return err
+		}
+		existing, ok := pf.Items[name]
+		if !ok {
+			return exitcode.NotFoundErr("PRESET_NOT_FOUND", fmt.Sprintf("预设 %q 不存在", name))
+		}
+		if expectedVersion != nil && existing.Version != *expectedVersion {
+			return exitcode.ConflictErr(
+				"VERSION_CONFLICT",
+				fmt.Sprintf("预设 %q 版本冲突：期望版本 %d，当前版本 %d", name, *expectedVersion, existing.Version),
+			).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", existing.Version)
+		}
+
+		if !force {
+			if refs := findPresetRefs(pf.Items, name); len(refs) > 0 {
+				return exitcode.ConflictErr(
+					"PRESET_IN_USE",
+					fmt.Sprintf("预设 %q 正被其他预设引用：%v（如确认删除请显式传入 --force）", name, refs),
+				).WithDetail("referencedBy", refs)
+			}
+		}
+
+		if !dryRun {
+			delete(pf.Items, name)
+			pf.Version++
+			pf.UpdatedAt = nowRFC3339()
+			raw, err := marshalIndented(pf)
+			if err != nil {
+				return err
+			}
+			if err := datadir.WriteFileAtomic(s.presetsPath(), raw); err != nil {
+				return err
+			}
+		}
+		removed = existing
+		return nil
+	})
 	if err != nil {
 		return model.Preset{}, err
 	}
-	existing, ok := pf.Items[name]
-	if !ok {
-		return model.Preset{}, exitcode.NotFoundErr("PRESET_NOT_FOUND", fmt.Sprintf("预设 %q 不存在", name))
-	}
-	if expectedVersion != nil && existing.Version != *expectedVersion {
-		return model.Preset{}, exitcode.ConflictErr(
-			"VERSION_CONFLICT",
-			fmt.Sprintf("预设 %q 版本冲突：期望版本 %d，当前版本 %d", name, *expectedVersion, existing.Version),
-		).WithDetail("expectedVersion", *expectedVersion).WithDetail("currentVersion", existing.Version)
-	}
-
-	if !force {
-		var refs []string
-		for otherName, other := range pf.Items {
-			if otherName == name {
-				continue
-			}
-			for _, inc := range other.Includes {
-				if inc == name {
-					refs = append(refs, otherName)
-					break
-				}
-			}
-		}
-		if len(refs) > 0 {
-			sort.Strings(refs)
-			return model.Preset{}, exitcode.ConflictErr(
-				"PRESET_IN_USE",
-				fmt.Sprintf("预设 %q 正被其他预设引用：%v（如确认删除请显式传入 --force）", name, refs),
-			).WithDetail("referencedBy", refs)
-		}
-	}
-
-	if dryRun {
-		return existing, nil
-	}
-	delete(pf.Items, name)
-	pf.Version++
-	pf.UpdatedAt = nowRFC3339()
-	raw, err := marshalIndented(pf)
-	if err != nil {
-		return model.Preset{}, err
-	}
-	if err := datadir.WriteFileAtomic(s.presetsPath(), raw); err != nil {
-		return model.Preset{}, err
-	}
-	return existing, nil
+	return removed, nil
 }
