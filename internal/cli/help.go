@@ -17,6 +17,8 @@ func (e *runtimeEnv) runHelp(args []string) int {
 
 func (e *runtimeEnv) showCommandHelp(cmd string, _ []string) int {
 	switch cmd {
+	case "help":
+		e.out(rootHelp())
 	case "apply":
 		e.out(applyHelp())
 	case "preset":
@@ -41,7 +43,7 @@ func rootHelp() string {
 
 命令:
   apply     写前全量严检，按具名预设将源模板读出并写入指定目标目录
-  preset    管理模板预设指针清单（list / show / set / remove / validate）
+  preset    管理模板预设指针清单（list / show / set / patch / add-entry / remove-entry / remove / validate）
   config    管理全局便携配置与默认排除规则（show / set / reset）
   guide     阅读内嵌多主题体系指南与安全落盘契约（无参数列目录 / <主题名> / all）
   version   输出当前版本号
@@ -95,12 +97,15 @@ func presetHelp() string {
   etpl preset list [--tag <TAG>] [--json]
   etpl preset show <名称> [--resolved] [--json]
   etpl preset set <名称> (--file <PATH|-> | 快捷参数...) [--expected-version N] [--allow-missing-source] [--dry-run] [--json]
+  etpl preset patch <名称> [增量参数...] [--expected-version N] [--dry-run] [--json]
+  etpl preset add-entry <名称> --source <PATH> [条目参数...] [--expected-version N] [--allow-missing-source] [--dry-run] [--json]
+  etpl preset remove-entry <名称> --entry-id <ID> [--expected-version N] [--dry-run] [--json]
   etpl preset remove <名称> [--expected-version N] [--force] [--dry-run] [--json]
   etpl preset validate [<名称> | --all] [--json]
 
-set 快捷参数（与 --file 互斥）:
+set 快捷参数（整包覆写，与 --file 互斥；单值参数禁止重复传入）:
   --source <PATH>            指向源文件或源目录的路径（自动规范化为绝对路径）
-  --kind <file|dir>          源类型（省略时根据本地路径自动探测）
+  --kind <file|dir>          源类型（省略时根据本地路径自动探测；注：--file JSON 内 entries[].kind 必填）
   --dest <RELPATH>           映射到目标目录内的相对路径（文件默认取源文件名，目录默认 .）
   --entry-id <ID>            条目自定义标识
   --exclude <PATTERN>        目录扫描附加排除模式（可重复）
@@ -108,11 +113,20 @@ set 快捷参数（与 --file 互斥）:
   --include <预设名>          引用子预设组合复用（可重复）
   --desc <TEXT>              预设简介
   --tag <TAG>                预设标签（可重复）
+
+通用寄存器选项（同时适用 --file 与快捷参数）:
   --allow-missing-source     登记时允许源路径暂不存在（apply 时仍强制校验）
+
+patch 增量参数（仅修改元信息/标签/组合引用，保留现有条目）:
+  --desc <TEXT>              更新预设简介
+  --add-tag <TAG>            追加标签（可重复）
+  --remove-tag <TAG>         移除标签（可重复）
+  --add-include <预设名>     追加引用子预设（可重复）
+  --remove-include <预设名>  移除引用子预设（可重复）
 
 示例:
   etpl preset set git-base --source E:\templates\base\.gitattributes
-  etpl preset set docs-tree --source E:\templates\docs --dest docs --exclude "*.tmp"
+  etpl preset add-entry git-base --source E:\templates\base\.editorconfig --entry-id editorconfig
   etpl preset set full-repo --file preset.json
   etpl preset validate --all
 `

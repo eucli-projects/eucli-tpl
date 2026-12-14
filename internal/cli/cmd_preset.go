@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,7 +14,7 @@ import (
 
 func (e *runtimeEnv) runPreset(args []string) error {
 	if len(args) == 0 {
-		return exitcode.InvalidArg("preset 需要子命令：list / show / set / remove / validate（运行 `etpl help preset` 查看用法）")
+		return exitcode.InvalidArg("preset 需要子命令：list / show / set / patch / add-entry / remove-entry / remove / validate（运行 `etpl help preset` 查看用法）")
 	}
 	switch args[0] {
 	case "list":
@@ -24,27 +23,35 @@ func (e *runtimeEnv) runPreset(args []string) error {
 		return e.runPresetShow(args[1:])
 	case "set":
 		return e.runPresetSet(args[1:])
+	case "patch":
+		return e.runPresetPatch(args[1:])
+	case "add-entry":
+		return e.runPresetAddEntry(args[1:])
+	case "remove-entry":
+		return e.runPresetRemoveEntry(args[1:])
 	case "remove":
 		return e.runPresetRemove(args[1:])
 	case "validate":
 		return e.runPresetValidate(args[1:])
 	default:
-		return exitcode.InvalidArg(fmt.Sprintf("未知 preset 子命令 %q（可用：list / show / set / remove / validate）", args[0]))
+		return exitcode.InvalidArg(fmt.Sprintf("未知 preset 子命令 %q（可用：list / show / set / patch / add-entry / remove-entry / remove / validate）", args[0]))
 	}
 }
 
 func (e *runtimeEnv) runPresetList(args []string) error {
+	pos, flags, err := parseCommandArgs(args, map[string]bool{"--tag": true}, nil)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return exitcode.InvalidArg(fmt.Sprintf("preset list 不接受位置参数：%v", pos))
+	}
 	var filterTags []string
-	for i := 0; i < len(args); i++ {
-		name, inline, hasInline := splitFlagToken(args[i])
-		if name != "--tag" {
-			return exitcode.InvalidArg(fmt.Sprintf("preset list 未知选项或参数：%s", args[i]))
-		}
-		val, err := resolveFlagVal(args, &i, name, inline, hasInline)
-		if err != nil {
+	for _, f := range flags {
+		if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
 			return err
 		}
-		filterTags = append(filterTags, strings.TrimSpace(val))
+		filterTags = append(filterTags, strings.TrimSpace(f.Value))
 	}
 
 	st, err := e.openStore()
@@ -106,19 +113,15 @@ func matchesAllTags(presetTags, required []string) bool {
 }
 
 func (e *runtimeEnv) runPresetShow(args []string) error {
-	if len(args) == 0 || strings.HasPrefix(args[0], "--") {
-		return exitcode.InvalidArg("preset show 需要位置参数：<预设名>")
+	pos, flags, err := parseCommandArgs(args, nil, map[string]bool{"--resolved": true})
+	if err != nil {
+		return err
 	}
-	presetName := args[0]
-
-	var resolved bool
-	for _, a := range args[1:] {
-		if a == "--resolved" {
-			resolved = true
-			continue
-		}
-		return exitcode.InvalidArg(fmt.Sprintf("preset show 未知选项或参数：%s", a))
+	if len(pos) != 1 {
+		return exitcode.InvalidArg("preset show 需要唯一位置参数：<预设名>")
 	}
+	presetName := pos[0]
+	resolved := len(flags) > 0
 
 	st, err := e.openStore()
 	if err != nil {
@@ -193,62 +196,90 @@ func displayEntryDest(ent model.SourceEntry) string {
 
 type presetSetOpts struct {
 	specFile           string
+	specFileSet        bool
 	usedShortcut       bool
 	expectedVersion    *int64
 	dryRun             bool
 	allowMissingSource bool
 
 	desc              string
+	descSet           bool
 	tags              []string
 	includes          []string
 	sourcePath        string
+	sourceSet         bool
 	kind              string
+	kindSet           bool
 	dest              string
+	destSet           bool
 	entryID           string
+	entryIDSet        bool
 	excludes          []string
 	noDefaultExcludes bool
 }
 
-func parsePresetSetFlags(args []string) (presetSetOpts, error) {
+func parsePresetSetFlags(args []string) (string, presetSetOpts, error) {
 	var opts presetSetOpts
-	for i := 0; i < len(args); i++ {
-		if err := applyPresetSetFlag(args, &i, &opts); err != nil {
-			return opts, err
+	pos, flags, err := parseCommandArgs(
+		args,
+		map[string]bool{
+			"--file":             true,
+			"--desc":             true,
+			"--tag":              true,
+			"--include":          true,
+			"--source":           true,
+			"--kind":             true,
+			"--dest":             true,
+			"--entry-id":         true,
+			"--exclude":          true,
+			"--expected-version": true,
+		},
+		map[string]bool{
+			"--dry-run":              true,
+			"--allow-missing-source": true,
+			"--no-default-excludes":  true,
+		},
+	)
+	if err != nil {
+		return "", opts, err
+	}
+	if len(pos) != 1 {
+		return "", opts, exitcode.InvalidArg("preset set 需要唯一位置参数：<预设名>")
+	}
+	for _, f := range flags {
+		if err := applyPresetSetParsedFlag(f, &opts); err != nil {
+			return "", opts, err
 		}
 	}
-	return opts, nil
+	return pos[0], opts, nil
 }
 
-func applyPresetSetFlag(args []string, idx *int, opts *presetSetOpts) error {
-	name, inline, hasInline := splitFlagToken(args[*idx])
-	switch name {
+func applyPresetSetParsedFlag(f parsedFlag, opts *presetSetOpts) error {
+	switch f.Name {
 	case "--dry-run":
 		opts.dryRun = true
-		return nil
 	case "--allow-missing-source":
 		opts.allowMissingSource = true
-		return nil
 	case "--no-default-excludes":
 		opts.noDefaultExcludes = true
 		opts.usedShortcut = true
-		return nil
-	}
-
-	raw, err := resolveFlagVal(args, idx, name, inline, hasInline)
-	if err != nil {
-		return err
-	}
-	switch name {
 	case "--file":
-		opts.specFile = raw
+		if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
+			return err
+		}
+		if opts.specFileSet {
+			return exitcode.InvalidArg("选项 --file 不能重复传入")
+		}
+		opts.specFile = f.Value
+		opts.specFileSet = true
 	case "--expected-version":
-		v, err := parseInt64Flag(name, raw)
+		v, err := parseExpectedVersion(f.Value)
 		if err != nil {
 			return err
 		}
-		opts.expectedVersion = &v
+		opts.expectedVersion = v
 	default:
-		return applyPresetShortcutFlag(name, raw, opts)
+		return applyPresetShortcutFlag(f.Name, f.Value, opts)
 	}
 	return nil
 }
@@ -256,33 +287,72 @@ func applyPresetSetFlag(args []string, idx *int, opts *presetSetOpts) error {
 func applyPresetShortcutFlag(name, raw string, opts *presetSetOpts) error {
 	switch name {
 	case "--desc":
+		if opts.descSet {
+			return exitcode.InvalidArg("快捷参数 --desc 不能重复传入")
+		}
 		opts.desc = raw
+		opts.descSet = true
 	case "--tag":
+		if _, err := requireNonEmptyFlagVal(name, raw); err != nil {
+			return err
+		}
 		opts.tags = append(opts.tags, raw)
 	case "--include":
+		if _, err := requireNonEmptyFlagVal(name, raw); err != nil {
+			return err
+		}
 		opts.includes = append(opts.includes, raw)
 	case "--source":
+		if _, err := requireNonEmptyFlagVal(name, raw); err != nil {
+			return err
+		}
+		if opts.sourceSet {
+			return exitcode.InvalidArg("快捷参数 --source 不能重复传入（多条目预设请使用 --file 或 `preset add-entry`）")
+		}
 		opts.sourcePath = raw
+		opts.sourceSet = true
 	case "--kind":
+		if _, err := requireNonEmptyFlagVal(name, raw); err != nil {
+			return err
+		}
+		if opts.kindSet {
+			return exitcode.InvalidArg("快捷参数 --kind 不能重复传入")
+		}
 		opts.kind = strings.ToLower(strings.TrimSpace(raw))
+		opts.kindSet = true
 	case "--dest":
+		if _, err := requireNonEmptyFlagVal(name, raw); err != nil {
+			return err
+		}
+		if opts.destSet {
+			return exitcode.InvalidArg("快捷参数 --dest 不能重复传入")
+		}
 		opts.dest = raw
+		opts.destSet = true
 	case "--entry-id":
+		if _, err := requireNonEmptyFlagVal(name, raw); err != nil {
+			return err
+		}
+		if opts.entryIDSet {
+			return exitcode.InvalidArg("快捷参数 --entry-id 不能重复传入")
+		}
 		opts.entryID = raw
+		opts.entryIDSet = true
 	case "--exclude":
+		if _, err := requireNonEmptyFlagVal(name, raw); err != nil {
+			return err
+		}
 		opts.excludes = append(opts.excludes, raw)
-	default:
-		return exitcode.InvalidArg(fmt.Sprintf("preset set 未知选项或参数：%s", name))
 	}
 	opts.usedShortcut = true
 	return nil
 }
 
 func (e *runtimeEnv) buildPresetFromSetOpts(presetName string, opts presetSetOpts) (model.Preset, error) {
-	if opts.specFile != "" && opts.usedShortcut {
+	if opts.specFileSet && opts.usedShortcut {
 		return model.Preset{}, exitcode.InvalidArg("preset set 中 --file 与快捷参数互斥，请二选一")
 	}
-	if opts.specFile != "" {
+	if opts.specFileSet {
 		return e.loadPresetFromFile(presetName, opts.specFile)
 	}
 	return buildShortcutPreset(presetName, opts)
@@ -294,7 +364,7 @@ func (e *runtimeEnv) loadPresetFromFile(presetName, specFile string) (model.Pres
 		return model.Preset{}, err
 	}
 	var p model.Preset
-	if err := json.Unmarshal(raw, &p); err != nil {
+	if err := model.DecodeStrictJSON(raw, &p); err != nil {
 		return model.Preset{}, exitcode.InvalidArg(fmt.Sprintf("解析预设文件 JSON 失败：%v", err))
 	}
 	if p.Name != "" && p.Name != presetName {
@@ -317,42 +387,46 @@ func buildShortcutPreset(presetName string, opts presetSetOpts) (model.Preset, e
 		Tags:        opts.tags,
 		Includes:    opts.includes,
 	}
-	if opts.sourcePath == "" {
-		if opts.kind != "" || opts.dest != "" || opts.entryID != "" || len(opts.excludes) > 0 || opts.noDefaultExcludes {
+	if !opts.sourceSet {
+		if opts.kindSet || opts.destSet || opts.entryIDSet || len(opts.excludes) > 0 || opts.noDefaultExcludes {
 			return model.Preset{}, exitcode.InvalidArg("指定条目参数（--kind/--dest/--entry-id/--exclude/--no-default-excludes）时必须同时指定 --source")
 		}
 		return p, nil
 	}
+	ent, err := buildEntryFromOpts(opts)
+	if err != nil {
+		return model.Preset{}, err
+	}
+	p.Entries = []model.SourceEntry{ent}
+	return p, nil
+}
+
+func buildEntryFromOpts(opts presetSetOpts) (model.SourceEntry, error) {
 	absSource, err := filepath.Abs(strings.TrimSpace(opts.sourcePath))
 	if err != nil {
-		return model.Preset{}, exitcode.Validation(fmt.Sprintf("无法解析源路径 %q：%v", opts.sourcePath, err))
+		return model.SourceEntry{}, exitcode.Validation(fmt.Sprintf("无法解析源路径 %q：%v", opts.sourcePath, err))
 	}
 	resolvedKind, err := resolveEntryKind(absSource, opts.kind, opts.allowMissingSource)
 	if err != nil {
-		return model.Preset{}, err
+		return model.SourceEntry{}, err
 	}
 	var useDef *bool
 	if opts.noDefaultExcludes {
 		f := false
 		useDef = &f
 	}
-	p.Entries = []model.SourceEntry{{
+	return model.SourceEntry{
 		ID:                 opts.entryID,
 		Kind:               resolvedKind,
 		Source:             filepath.Clean(absSource),
 		Dest:               opts.dest,
 		Exclude:            opts.excludes,
 		UseDefaultExcludes: useDef,
-	}}
-	return p, nil
+	}, nil
 }
 
 func (e *runtimeEnv) runPresetSet(args []string) error {
-	if len(args) == 0 || strings.HasPrefix(args[0], "--") {
-		return exitcode.InvalidArg("preset set 需要位置参数：<预设名>")
-	}
-	presetName := args[0]
-	opts, err := parsePresetSetFlags(args[1:])
+	presetName, opts, err := parsePresetSetFlags(args)
 	if err != nil {
 		return err
 	}
@@ -392,6 +466,286 @@ func (e *runtimeEnv) runPresetSet(args []string) error {
 	}
 	e.outf("已%s模板预设 %s（版本：%d，entries=%d，includes=%d）。\n",
 		actionCN, saved.Name, saved.Version, len(saved.Entries), len(saved.Includes))
+	return nil
+}
+
+type presetPatchOpts struct {
+	desc            *string
+	addTags         []string
+	removeTags      map[string]bool
+	addIncludes     []string
+	removeIncludes  map[string]bool
+	expectedVersion *int64
+	dryRun          bool
+	changed         bool
+}
+
+func parsePresetPatchFlags(args []string) (string, presetPatchOpts, error) {
+	opts := presetPatchOpts{
+		removeTags:     make(map[string]bool),
+		removeIncludes: make(map[string]bool),
+	}
+	pos, flags, err := parseCommandArgs(
+		args,
+		map[string]bool{
+			"--desc":             true,
+			"--add-tag":          true,
+			"--remove-tag":       true,
+			"--add-include":      true,
+			"--remove-include":   true,
+			"--expected-version": true,
+		},
+		map[string]bool{"--dry-run": true},
+	)
+	if err != nil {
+		return "", opts, err
+	}
+	if len(pos) != 1 {
+		return "", opts, exitcode.InvalidArg("preset patch 需要唯一位置参数：<预设名>")
+	}
+	for _, f := range flags {
+		if err := applyPresetPatchFlag(f, &opts); err != nil {
+			return "", opts, err
+		}
+	}
+	return pos[0], opts, nil
+}
+
+func applyPresetPatchFlag(f parsedFlag, opts *presetPatchOpts) error {
+	switch f.Name {
+	case "--dry-run":
+		opts.dryRun = true
+		return nil
+	case "--expected-version":
+		v, err := parseExpectedVersion(f.Value)
+		if err != nil {
+			return err
+		}
+		opts.expectedVersion = v
+		return nil
+	case "--desc":
+		v := f.Value
+		opts.desc = &v
+	case "--add-tag":
+		if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
+			return err
+		}
+		opts.addTags = append(opts.addTags, f.Value)
+	case "--remove-tag":
+		opts.removeTags[f.Value] = true
+	case "--add-include":
+		if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
+			return err
+		}
+		opts.addIncludes = append(opts.addIncludes, f.Value)
+	case "--remove-include":
+		opts.removeIncludes[f.Value] = true
+	}
+	opts.changed = true
+	return nil
+}
+
+func (e *runtimeEnv) runPresetPatch(args []string) error {
+	presetName, opts, err := parsePresetPatchFlags(args)
+	if err != nil {
+		return err
+	}
+	if !opts.changed {
+		return exitcode.InvalidArg("preset patch 至少需要指定一个增量改动选项")
+	}
+
+	st, err := e.openStore()
+	if err != nil {
+		return err
+	}
+	saved, err := st.PatchPreset(presetName, opts.expectedVersion, opts.dryRun, func(cur *model.Preset) error {
+		if opts.desc != nil {
+			cur.Description = *opts.desc
+		}
+		if len(opts.removeTags) > 0 || len(opts.addTags) > 0 {
+			var tags []string
+			for _, t := range cur.Tags {
+				if !opts.removeTags[t] {
+					tags = append(tags, t)
+				}
+			}
+			cur.Tags = append(tags, opts.addTags...)
+		}
+		if len(opts.removeIncludes) > 0 || len(opts.addIncludes) > 0 {
+			var incs []string
+			for _, inc := range cur.Includes {
+				if !opts.removeIncludes[inc] {
+					incs = append(incs, inc)
+				}
+			}
+			cur.Includes = model.DeduplicateStrings(append(incs, opts.addIncludes...))
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if e.globals.jsonOutput {
+		return e.emitJSON("preset patch", map[string]any{"dryRun": opts.dryRun, "preset": saved})
+	}
+	if opts.dryRun {
+		e.outf("[预演] 将增量更新预设 %s（目标版本：%d，entries=%d，includes=%d），未写入磁盘。\n",
+			saved.Name, saved.Version, len(saved.Entries), len(saved.Includes))
+		return nil
+	}
+	e.outf("已增量更新预设 %s（版本：%d，entries=%d，includes=%d）。\n",
+		saved.Name, saved.Version, len(saved.Entries), len(saved.Includes))
+	return nil
+}
+
+func (e *runtimeEnv) runPresetAddEntry(args []string) error {
+	presetName, opts, err := parsePresetAddEntryFlags(args)
+	if err != nil {
+		return err
+	}
+	if !opts.sourceSet {
+		return exitcode.InvalidArg("preset add-entry 必须指定 --source <源路径>")
+	}
+	ent, err := buildEntryFromOpts(opts)
+	if err != nil {
+		return err
+	}
+	if !opts.allowMissingSource {
+		if err := verifySourceOnRegister(ent); err != nil {
+			return err
+		}
+	}
+
+	st, err := e.openStore()
+	if err != nil {
+		return err
+	}
+	saved, err := st.PatchPreset(presetName, opts.expectedVersion, opts.dryRun, func(cur *model.Preset) error {
+		cur.Entries = append(cur.Entries, ent)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if e.globals.jsonOutput {
+		return e.emitJSON("preset add-entry", map[string]any{"dryRun": opts.dryRun, "preset": saved})
+	}
+	if opts.dryRun {
+		e.outf("[预演] 将向预设 %s 追加条目（目标版本：%d，entries=%d），未写入磁盘。\n",
+			saved.Name, saved.Version, len(saved.Entries))
+		return nil
+	}
+	e.outf("已向预设 %s 追加条目（版本：%d，entries=%d）。\n", saved.Name, saved.Version, len(saved.Entries))
+	return nil
+}
+
+func parsePresetAddEntryFlags(args []string) (string, presetSetOpts, error) {
+	var opts presetSetOpts
+	pos, flags, err := parseCommandArgs(
+		args,
+		map[string]bool{
+			"--source":           true,
+			"--kind":             true,
+			"--dest":             true,
+			"--entry-id":         true,
+			"--exclude":          true,
+			"--expected-version": true,
+		},
+		map[string]bool{
+			"--dry-run":              true,
+			"--allow-missing-source": true,
+			"--no-default-excludes":  true,
+		},
+	)
+	if err != nil {
+		return "", opts, err
+	}
+	if len(pos) != 1 {
+		return "", opts, exitcode.InvalidArg("preset add-entry 需要唯一位置参数：<预设名>")
+	}
+	for _, f := range flags {
+		if err := applyPresetSetParsedFlag(f, &opts); err != nil {
+			return "", opts, err
+		}
+	}
+	return pos[0], opts, nil
+}
+
+func (e *runtimeEnv) runPresetRemoveEntry(args []string) error {
+	pos, flags, err := parseCommandArgs(
+		args,
+		map[string]bool{"--entry-id": true, "--expected-version": true},
+		map[string]bool{"--dry-run": true},
+	)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return exitcode.InvalidArg("preset remove-entry 需要唯一位置参数：<预设名>")
+	}
+	presetName := pos[0]
+	var (
+		entryID         string
+		expectedVersion *int64
+		dryRun          bool
+	)
+	for _, f := range flags {
+		switch f.Name {
+		case "--dry-run":
+			dryRun = true
+		case "--entry-id":
+			if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
+				return err
+			}
+			entryID = f.Value
+		case "--expected-version":
+			v, err := parseExpectedVersion(f.Value)
+			if err != nil {
+				return err
+			}
+			expectedVersion = v
+		}
+	}
+	if entryID == "" {
+		return exitcode.InvalidArg("preset remove-entry 必须指定 --entry-id <条目ID>")
+	}
+
+	st, err := e.openStore()
+	if err != nil {
+		return err
+	}
+	saved, err := st.PatchPreset(presetName, expectedVersion, dryRun, func(cur *model.Preset) error {
+		next := make([]model.SourceEntry, 0, len(cur.Entries))
+		found := false
+		for _, ent := range cur.Entries {
+			if ent.ID == entryID {
+				found = true
+				continue
+			}
+			next = append(next, ent)
+		}
+		if !found {
+			return exitcode.NotFoundErr("ENTRY_NOT_FOUND", fmt.Sprintf("预设 %q 中不存在条目 ID %q", presetName, entryID))
+		}
+		cur.Entries = next
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if e.globals.jsonOutput {
+		return e.emitJSON("preset remove-entry", map[string]any{"dryRun": dryRun, "preset": saved})
+	}
+	if dryRun {
+		e.outf("[预演] 将从预设 %s 移除条目 %s（目标版本：%d，剩余 entries=%d），未写入磁盘。\n",
+			saved.Name, entryID, saved.Version, len(saved.Entries))
+		return nil
+	}
+	e.outf("已从预设 %s 移除条目 %s（版本：%d，剩余 entries=%d）。\n",
+		saved.Name, entryID, saved.Version, len(saved.Entries))
 	return nil
 }
 
@@ -456,36 +810,36 @@ func verifySourceOnRegister(ent model.SourceEntry) error {
 }
 
 func (e *runtimeEnv) runPresetRemove(args []string) error {
-	if len(args) == 0 || strings.HasPrefix(args[0], "--") {
-		return exitcode.InvalidArg("preset remove 需要位置参数：<预设名>")
+	pos, flags, err := parseCommandArgs(
+		args,
+		map[string]bool{"--expected-version": true},
+		map[string]bool{"--force": true, "--dry-run": true},
+	)
+	if err != nil {
+		return err
 	}
-	presetName := args[0]
-	rest := args[1:]
+	if len(pos) != 1 {
+		return exitcode.InvalidArg("preset remove 需要唯一位置参数：<预设名>")
+	}
+	presetName := pos[0]
 
 	var (
 		expectedVersion *int64
 		force           bool
 		dryRun          bool
 	)
-	for i := 0; i < len(rest); i++ {
-		name, inline, hasInline := splitFlagToken(rest[i])
-		switch name {
+	for _, f := range flags {
+		switch f.Name {
 		case "--force":
 			force = true
 		case "--dry-run":
 			dryRun = true
 		case "--expected-version":
-			raw, err := resolveFlagVal(rest, &i, name, inline, hasInline)
+			v, err := parseExpectedVersion(f.Value)
 			if err != nil {
 				return err
 			}
-			v, err := parseInt64Flag(name, raw)
-			if err != nil {
-				return err
-			}
-			expectedVersion = &v
-		default:
-			return exitcode.InvalidArg(fmt.Sprintf("preset remove 未知选项或参数：%s", rest[i]))
+			expectedVersion = v
 		}
 	}
 
@@ -509,22 +863,17 @@ func (e *runtimeEnv) runPresetRemove(args []string) error {
 }
 
 func (e *runtimeEnv) runPresetValidate(args []string) error {
-	var (
-		validateAll bool
-		targetName  string
-	)
-	for _, a := range args {
-		switch {
-		case a == "--all":
-			validateAll = true
-		case strings.HasPrefix(a, "--"):
-			return exitcode.InvalidArg(fmt.Sprintf("preset validate 未知选项：%s", a))
-		default:
-			if targetName != "" {
-				return exitcode.InvalidArg("preset validate 最多指定一个预设名（或使用 --all）")
-			}
-			targetName = a
-		}
+	pos, flags, err := parseCommandArgs(args, nil, map[string]bool{"--all": true})
+	if err != nil {
+		return err
+	}
+	validateAll := len(flags) > 0
+	if len(pos) > 1 {
+		return exitcode.InvalidArg("preset validate 最多指定一个预设名（或使用 --all）")
+	}
+	var targetName string
+	if len(pos) == 1 {
+		targetName = pos[0]
 	}
 	if validateAll && targetName != "" {
 		return exitcode.InvalidArg("preset validate 中 <预设名> 与 --all 互斥")

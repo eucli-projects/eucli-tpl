@@ -61,57 +61,67 @@ type configSetOpts struct {
 
 func parseConfigSetFlags(args []string, cfg *model.Config) (configSetOpts, error) {
 	var opts configSetOpts
-	for i := 0; i < len(args); i++ {
-		if err := applyConfigSetFlag(args, &i, cfg, &opts); err != nil {
+	pos, flags, err := parseCommandArgs(
+		args,
+		map[string]bool{
+			"--max-files":        true,
+			"--max-total-bytes":  true,
+			"--default-exclude":  true,
+			"--expected-version": true,
+		},
+		map[string]bool{
+			"--dry-run":                true,
+			"--clear-default-excludes": true,
+		},
+	)
+	if err != nil {
+		return opts, err
+	}
+	if len(pos) > 0 {
+		return opts, exitcode.InvalidArg(fmt.Sprintf("config set 不接受位置参数：%v", pos))
+	}
+	for _, f := range flags {
+		if err := applyParsedConfigFlag(f, cfg, &opts); err != nil {
 			return opts, err
 		}
 	}
 	return opts, nil
 }
 
-func applyConfigSetFlag(args []string, idx *int, cfg *model.Config, opts *configSetOpts) error {
-	name, inline, hasInline := splitFlagToken(args[*idx])
-	switch name {
+func applyParsedConfigFlag(f parsedFlag, cfg *model.Config, opts *configSetOpts) error {
+	switch f.Name {
 	case "--dry-run":
 		opts.dryRun = true
-		return nil
 	case "--clear-default-excludes":
 		opts.clearExcludes = true
 		opts.changed = true
-		return nil
-	}
-
-	raw, err := resolveFlagVal(args, idx, name, inline, hasInline)
-	if err != nil {
-		return err
-	}
-	switch name {
 	case "--max-files":
-		v, err := parseIntFlag(name, raw)
+		v, err := parseIntFlag(f.Name, f.Value)
 		if err != nil {
 			return err
 		}
 		cfg.MaxFiles = v
 		opts.changed = true
 	case "--max-total-bytes":
-		v, err := parseInt64Flag(name, raw)
+		v, err := parseInt64Flag(f.Name, f.Value)
 		if err != nil {
 			return err
 		}
 		cfg.MaxTotalBytes = v
 		opts.changed = true
 	case "--default-exclude":
-		opts.newExcludes = append(opts.newExcludes, raw)
+		if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
+			return err
+		}
+		opts.newExcludes = append(opts.newExcludes, f.Value)
 		opts.excludesSpecified = true
 		opts.changed = true
 	case "--expected-version":
-		v, err := parseInt64Flag(name, raw)
+		v, err := parseExpectedVersion(f.Value)
 		if err != nil {
 			return err
 		}
-		opts.expectedVersion = &v
-	default:
-		return exitcode.InvalidArg(fmt.Sprintf("config set 未知选项或参数：%s", args[*idx]))
+		opts.expectedVersion = v
 	}
 	return nil
 }
@@ -157,30 +167,34 @@ func (e *runtimeEnv) runConfigSet(args []string) error {
 }
 
 func (e *runtimeEnv) runConfigReset(args []string) error {
+	pos, flags, err := parseCommandArgs(
+		args,
+		map[string]bool{"--expected-version": true},
+		map[string]bool{"--yes": true, "--dry-run": true},
+	)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return exitcode.InvalidArg(fmt.Sprintf("config reset 不接受位置参数：%v", pos))
+	}
 	var (
 		yes             bool
 		dryRun          bool
 		expectedVersion *int64
 	)
-	for i := 0; i < len(args); i++ {
-		name, inline, hasInline := splitFlagToken(args[i])
-		switch name {
+	for _, f := range flags {
+		switch f.Name {
 		case "--yes":
 			yes = true
 		case "--dry-run":
 			dryRun = true
 		case "--expected-version":
-			raw, err := resolveFlagVal(args, &i, name, inline, hasInline)
+			v, err := parseExpectedVersion(f.Value)
 			if err != nil {
 				return err
 			}
-			v, err := parseInt64Flag(name, raw)
-			if err != nil {
-				return err
-			}
-			expectedVersion = &v
-		default:
-			return exitcode.InvalidArg(fmt.Sprintf("config reset 未知选项或参数：%s", args[i]))
+			expectedVersion = v
 		}
 	}
 	if !yes && !dryRun {

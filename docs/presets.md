@@ -38,21 +38,21 @@
 
 ## 二、路径指针与 `dest` 映射规则
 
-1. **源指针 `source`**：保存为规范化的绝对路径。登记时默认立即检查路径是否存在及类型是否匹配（若确需先写配方再补源文件，可显式传入 `--allow-missing-source`）。
+1. **源指针 `source`**：保存为规范化的绝对路径；JSON 文件（`--file`）中 `entries[].kind` 为必填字段（`file` 或 `dir`）。登记时默认立即检查路径是否存在及类型是否匹配（`--allow-missing-source` 同时适用 `--file` 与快捷模式）。
 2. **文件条目（`kind: "file"`）**：
    - 省略 `dest` 时，默认落到 `<target-dir>/<源文件名>`。
-   - 显式指定 `dest`（如 `docs/usage.md`）时，落到 `<target-dir>/docs/usage.md` 并自动补齐所需父目录。
+   - 显式指定 `dest`（如 `docs/usage.md`）时，落到 `<target-dir>/docs/usage.md` 并自动补齐所需父目录（禁止以 `/` 或 `\` 结尾）。
 3. **目录条目（`kind: "dir"`）**：
    - 省略 `dest` 或设为 `.` 时，把源目录内部所有子目录与文件直接铺入 `<target-dir>`。
    - 显式指定 `dest`（如 `docs`）时，铺入 `<target-dir>/docs/` 下，完整保留源目录内部层级（含空子目录）。
-4. **相对路径防逃逸**：`dest` 必须是相对路径，严禁绝对路径、驱动器盘符或 `..` 越界穿越。
+4. **相对路径与 Windows 安全规范**：`dest` 必须是相对路径，严禁绝对路径、驱动器盘符、`..` 越界穿越、控制字符、纯点段、尾随点或空格以及 Windows 保留设备名。
 
 ---
 
 ## 三、组合复用与排除规则
 
 - **组合复用（`includes`）**：按深度优先展开子预设，自动去重菱形引用，检测到循环引用立即报错（退出码 `2`）。
-- **默认安全排除**：扫描目录树时默认启用全局 `defaultExcludes`（内置 `.git`、`.hg`、`.svn`、`.DS_Store`、`Thumbs.db`），避免误将版本库元数据或系统垃圾文件写入新仓库。单条目可通过 `useDefaultExcludes: false` 关闭，也可叠加条目专属 `exclude` 匹配规则（支持按段名或相对路径 glob 匹配）。
+- **默认安全排除**：扫描目录树时默认启用全局 `defaultExcludes`（内置 `.git`、`.hg`、`.svn`、`.DS_Store`、`Thumbs.db`），避免误将版本库元数据或系统垃圾文件写入新仓库。单条目可通过 `useDefaultExcludes: false` 关闭，也可叠加条目专属 `exclude` 匹配规则（支持按段名或相对路径 glob 匹配；Windows 下默认大小写不敏感）。
 
 ---
 

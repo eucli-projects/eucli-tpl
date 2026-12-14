@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	euclitpl "eucli-tpl"
 	"eucli-tpl/internal/datadir"
@@ -158,6 +159,55 @@ func extractGlobalFlags(args []string) (globalFlags, []string, error) {
 	return g, rest, nil
 }
 
+type parsedFlag struct {
+	Name  string
+	Value string
+}
+
+func parseCommandArgs(args []string, valueFlags, boolFlags map[string]bool) ([]string, []parsedFlag, error) {
+	var positionals []string
+	var flags []parsedFlag
+	stopFlags := false
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if stopFlags {
+			positionals = append(positionals, arg)
+			continue
+		}
+		if arg == "--" {
+			stopFlags = true
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			positionals = append(positionals, arg)
+			continue
+		}
+		name, inline, hasInline := splitFlagToken(arg)
+		if boolFlags[name] {
+			if hasInline {
+				return nil, nil, exitcode.InvalidArg(fmt.Sprintf("布尔选项 %s 不接受赋值参数", name))
+			}
+			flags = append(flags, parsedFlag{Name: name})
+			continue
+		}
+		if valueFlags[name] {
+			val := inline
+			if !hasInline {
+				if i+1 >= len(args) {
+					return nil, nil, exitcode.InvalidArg(fmt.Sprintf("选项 %s 缺少参数值", name))
+				}
+				i++
+				val = args[i]
+			}
+			flags = append(flags, parsedFlag{Name: name, Value: val})
+			continue
+		}
+		return nil, nil, exitcode.InvalidArg(fmt.Sprintf("未知选项：%s", arg))
+	}
+	return positionals, flags, nil
+}
+
 func (e *runtimeEnv) openStore() (*store.Store, error) {
 	resolved, err := datadir.Resolve(e.globals.dataDirProvided, e.globals.dataDir)
 	if err != nil {
@@ -218,13 +268,6 @@ func (e *runtimeEnv) errf(format string, args ...any) {
 	_, _ = fmt.Fprintf(e.stderr, format, args...)
 }
 
-func resolveFlagVal(args []string, idx *int, name, inline string, hasInline bool) (string, error) {
-	if hasInline {
-		return inline, nil
-	}
-	return nextFlagValue(args, idx, name)
-}
-
 func writeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
@@ -249,16 +292,24 @@ func (e *runtimeEnv) runVersion() int {
 }
 
 func (e *runtimeEnv) readInputSource(pathOrDash string) ([]byte, error) {
+	if strings.TrimSpace(pathOrDash) == "" {
+		return nil, exitcode.InvalidArg("输入文件路径不能为空")
+	}
+	var raw []byte
+	var err error
 	if pathOrDash == "-" {
-		raw, err := io.ReadAll(e.stdin)
+		raw, err = io.ReadAll(e.stdin)
 		if err != nil {
 			return nil, exitcode.InvalidArg(fmt.Sprintf("读取 stdin 失败：%v", err))
 		}
-		return bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}), nil
+	} else {
+		raw, err = os.ReadFile(pathOrDash)
+		if err != nil {
+			return nil, exitcode.InvalidArg(fmt.Sprintf("读取文件 %q 失败：%v", pathOrDash, err))
+		}
 	}
-	raw, err := os.ReadFile(pathOrDash)
-	if err != nil {
-		return nil, exitcode.InvalidArg(fmt.Sprintf("读取文件 %q 失败：%v", pathOrDash, err))
+	if !utf8.Valid(raw) {
+		return nil, exitcode.InvalidArg("输入内容包含非法 UTF-8 字节序列")
 	}
 	return bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}), nil
 }
@@ -279,12 +330,15 @@ func parseInt64Flag(name, raw string) (int64, error) {
 	return v, nil
 }
 
-func nextFlagValue(args []string, idx *int, flagName string) (string, error) {
-	if *idx+1 >= len(args) {
-		return "", exitcode.InvalidArg(fmt.Sprintf("选项 %s 缺少参数值", flagName))
+func parseExpectedVersion(raw string) (*int64, error) {
+	v, err := parseInt64Flag("--expected-version", raw)
+	if err != nil {
+		return nil, err
 	}
-	*idx++
-	return args[*idx], nil
+	if v < 0 {
+		return nil, exitcode.InvalidArg("--expected-version 不能为负数")
+	}
+	return &v, nil
 }
 
 func splitFlagToken(arg string) (string, string, bool) {
@@ -295,4 +349,11 @@ func splitFlagToken(arg string) (string, string, bool) {
 		return arg[:idx], arg[idx+1:], true
 	}
 	return arg, "", false
+}
+
+func requireNonEmptyFlagVal(name, val string) (string, error) {
+	if strings.TrimSpace(val) == "" {
+		return "", exitcode.InvalidArg(fmt.Sprintf("选项 %s 的参数值不能为空", name))
+	}
+	return val, nil
 }
