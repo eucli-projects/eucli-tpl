@@ -1,2 +1,8 @@
+/dist/
+/etpl.exe
+/etpl
+*.test
+*.out
+etpl-data/
 .DS_Store
 Thumbs.db
