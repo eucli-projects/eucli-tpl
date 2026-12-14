@@ -1,0 +1,21 @@
+{
+  "id": "eucli-tpl",
+  "name": "eucli-tpl",
+  "description": "Pointer-based template preset materialization CLI with strict pre-flight checks (etpl)",
+  "versionSource": "version.json",
+  "package": {
+    "windowsExecutable": "etpl.exe",
+    "include": [
+      "README.md",
+      "docs/README.md",
+      "docs/overview.md",
+      "docs/presets.md",
+      "docs/safety.md",
+      "docs/usage.md",
+      "docs/development.md"
+    ]
+  },
+  "verify": {
+    "versionArgs": ["--version"]
+  }
+}
