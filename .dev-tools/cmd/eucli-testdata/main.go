@@ -1,18 +1,24 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"eucli-tpl-devtools/internal/toolutil"
 )
 
-const markerFileName = ".eucli-testdata.json"
+const (
+	markerFileName = ".eucli-testdata.json"
+	fixedTimestamp = "2026-12-16T00:00:00Z"
+	schemaVersion  = 2
+)
 
 type topicInfo struct {
 	Name        string `json:"name"`
@@ -26,17 +32,17 @@ type presetInfo struct {
 }
 
 var topicCatalog = []topicInfo{
-	{Name: "base-minimal", Description: "必备基底：合法 config.json、基准单文件源模板与最小指针预设"},
-	{Name: "rich-tree", Description: "目录树与组合预设：含中文路径/正文、空子目录、.git 杂项与 *.tmp 排除样本"},
-	{Name: "bulk-random", Description: "受控随机批量：按 --seed 与 --count 确定性生成多层级源模板树"},
-	{Name: "conflict-cases", Description: "冲突验证样本：预置含同名文件的目标目录，验证默认策略零覆盖拦截"},
-	{Name: "broken-and-corrupt", Description: "冻结坏指针与坏状态样本：断链源指针预设（退出码 5）与损坏配置目录（退出码 3）"},
+	{Name: "base-minimal", Description: "必备基底：最小 config.json、portal.json、本地文件与目录模板预设及同步 index.json"},
+	{Name: "mixed-github", Description: "双源混编：同一预设内混配本地路径与 GitHub 单文件/子目录指针"},
+	{Name: "bulk-random", Description: "受控随机批量：按 --seed 与 --count 确定性生成大量本地与 GitHub 平级预设"},
+	{Name: "conflict-sample", Description: "目标冲突样本：生成预置同名文件目标目录，供退出码 6 零覆盖验证"},
+	{Name: "broken-source", Description: "坏源样本：生成指向缺失本地路径的预设目录，供离线校验与退出码 5 验证"},
 }
 
 var presetCatalog = []presetInfo{
 	{Name: "minimal", Description: "最小可运行基底态", Topics: []string{"base-minimal"}},
-	{Name: "showcase", Description: "功能与安全验收全场景包", Topics: []string{"base-minimal", "rich-tree", "conflict-cases", "broken-and-corrupt"}},
-	{Name: "stress", Description: "高压批量随机目录树", Topics: []string{"base-minimal", "bulk-random"}},
+	{Name: "showcase", Description: "功能验收全场景包", Topics: []string{"base-minimal", "mixed-github", "conflict-sample", "broken-source"}},
+	{Name: "stress", Description: "高压批量随机预设集", Topics: []string{"base-minimal", "bulk-random"}},
 }
 
 type markerData struct {
@@ -47,15 +53,16 @@ type markerData struct {
 }
 
 type generateOpts struct {
-	outDir   string
-	repoRoot string
-	preset   string
-	topics   []string
-	seed     int64
-	count    int
-	append   bool
-	reset    bool
-	asJSON   bool
+	outDir        string
+	repoRoot      string
+	preset        string
+	topics        []string
+	seed          int64
+	count         int
+	githubAPIBase string
+	append        bool
+	reset         bool
+	asJSON        bool
 }
 
 type stringListFlag []string
@@ -68,6 +75,65 @@ func (s *stringListFlag) Set(v string) error {
 		}
 	}
 	return nil
+}
+
+type tdConfig struct {
+	SchemaVersion    int      `json:"schemaVersion"`
+	Version          int64    `json:"version"`
+	UpdatedAt        string   `json:"updatedAt"`
+	MaxFiles         int      `json:"maxFiles"`
+	MaxTotalBytes    int64    `json:"maxTotalBytes"`
+	MaxDownloadBytes int64    `json:"maxDownloadBytes"`
+	GitHubAPIBase    string   `json:"githubApiBase"`
+	GitHubTimeoutMs  int      `json:"githubTimeoutMs"`
+	DefaultExcludes  []string `json:"defaultExcludes"`
+}
+
+type tdPortal struct {
+	SchemaVersion int    `json:"schemaVersion"`
+	Version       int64  `json:"version"`
+	Content       string `json:"content"`
+	UpdatedAt     string `json:"updatedAt"`
+}
+
+type tdEntry struct {
+	ID         string   `json:"id"`
+	SourceType string   `json:"sourceType"`
+	Kind       string   `json:"kind"`
+	Dest       string   `json:"dest,omitempty"`
+	Source     string   `json:"source,omitempty"`
+	Repo       string   `json:"repo,omitempty"`
+	Ref        string   `json:"ref,omitempty"`
+	SubPath    string   `json:"subPath,omitempty"`
+	Exclude    []string `json:"exclude,omitempty"`
+}
+
+type tdPreset struct {
+	SchemaVersion int       `json:"schemaVersion"`
+	Name          string    `json:"name"`
+	Description   string    `json:"description,omitempty"`
+	Tags          []string  `json:"tags,omitempty"`
+	Entries       []tdEntry `json:"entries"`
+	Version       int64     `json:"version"`
+	CreatedAt     string    `json:"createdAt"`
+	UpdatedAt     string    `json:"updatedAt"`
+}
+
+type tdIndexEntry struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+	Version     int64    `json:"version"`
+	LocalCount  int      `json:"localCount"`
+	GitHubCount int      `json:"githubCount"`
+	Repos       []string `json:"repos,omitempty"`
+	UpdatedAt   string   `json:"updatedAt"`
+}
+
+type tdIndex struct {
+	SchemaVersion int            `json:"schemaVersion"`
+	GeneratedAt   string         `json:"generatedAt"`
+	Entries       []tdIndexEntry `json:"entries"`
 }
 
 func main() {
@@ -91,35 +157,34 @@ func run(args []string) int {
 }
 
 func printHelp() {
-	fmt.Print(`eucli-testdata (eucli-tpl) - 测试数据即代码生成器
+	fmt.Print(`eucli-testdata (eucli-tpl) - 测试数据即代码生成器（v2 平级双源模型）
 
 用法:
   eucli-testdata list [--json]
   eucli-testdata generate --out <DIR> [--preset minimal|showcase|stress] [--topic <T> ...]
-                          [--seed N] [--count N] [--repo-root DIR]
+                          [--seed N] [--count N] [--github-api-base URL] [--repo-root DIR]
                           [--append] [--reset] [--json]
 `)
 }
 
 func runList(args []string) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
-	asJSON := fs.Bool("json", false, "以 JSON 输出目录")
+	asJSON := fs.Bool("json", false, "以 JSON 输出")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(map[string]any{"topics": topicCatalog, "presets": presetCatalog})
+		b, _ := json.MarshalIndent(map[string]any{"topics": topicCatalog, "presets": presetCatalog}, "", "  ")
+		fmt.Println(string(b))
 		return 0
 	}
-	fmt.Println("主题原子：")
+	fmt.Println("可用主题（--topic）：")
 	for _, t := range topicCatalog {
-		fmt.Printf("  - %-20s %s\n", t.Name, t.Description)
+		fmt.Printf("  %-16s %s\n", t.Name, t.Description)
 	}
-	fmt.Println("叠层预设：")
+	fmt.Println("\n可用预设（--preset）：")
 	for _, p := range presetCatalog {
-		fmt.Printf("  - %-20s [%s] %s\n", p.Name, strings.Join(p.Topics, ", "), p.Description)
+		fmt.Printf("  %-16s %s [%s]\n", p.Name, p.Description, strings.Join(p.Topics, ", "))
 	}
 	return 0
 }
@@ -128,34 +193,74 @@ func runGenerate(args []string) int {
 	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
 	var opts generateOpts
 	var topics stringListFlag
-	fs.StringVar(&opts.outDir, "out", "", "必填：外部输出目录")
-	fs.StringVar(&opts.repoRoot, "repo-root", "", "源码仓根目录（用于越界拦截）")
-	fs.StringVar(&opts.preset, "preset", "", "预设名：minimal | showcase | stress")
-	fs.Var(&topics, "topic", "主题原子名（可重复或逗号分隔）")
-	fs.Int64Var(&opts.seed, "seed", 20261214, "确定性随机种子")
-	fs.IntVar(&opts.count, "count", 30, "bulk-random 生成文件数")
-	fs.BoolVar(&opts.append, "append", false, "防重增量追加模式")
-	fs.BoolVar(&opts.reset, "reset", false, "仅在存在生成器标记时重置目录")
-	fs.BoolVar(&opts.asJSON, "json", false, "输出 JSON 摘要")
+	fs.StringVar(&opts.outDir, "out", "", "外部输出目录（必填）")
+	fs.StringVar(&opts.repoRoot, "repo-root", "", "仓库根目录（用于防误写守卫）")
+	fs.StringVar(&opts.preset, "preset", "", "预设组合（minimal / showcase / stress）")
+	fs.Var(&topics, "topic", "主题原子（可重复）")
+	fs.Int64Var(&opts.seed, "seed", 20261216, "确定性随机种子")
+	fs.IntVar(&opts.count, "count", 20, "bulk-random 随机预设数量")
+	fs.StringVar(&opts.githubAPIBase, "github-api-base", "https://api.github.com", "GitHub API 基础地址")
+	fs.BoolVar(&opts.append, "append", false, "在既有目录中增量追加新批次")
+	fs.BoolVar(&opts.reset, "reset", false, "清空带标记的既有输出目录并重新生成")
+	fs.BoolVar(&opts.asJSON, "json", false, "以 JSON 输出摘要")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	opts.topics = topics
-
 	summary, err := generateData(opts)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
 		return 1
 	}
 	if opts.asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(summary)
+		b, _ := json.MarshalIndent(summary, "", "  ")
+		fmt.Println(string(b))
 		return 0
 	}
-	fmt.Printf("[OK]   generated eucli-tpl testdata at %s (topics=%s, seed=%d)\n",
-		summary["outDir"], strings.Join(summary["topics"].([]string), ","), opts.seed)
+	fmt.Printf("[OK]   generated eucli-tpl v2 testdata -> %s (presets=%d)\n", summary["outDir"], summary["presetCount"])
 	return 0
+}
+
+func resolveTopics(preset string, explicit []string) ([]string, error) {
+	seen := make(map[string]bool)
+	var ordered []string
+	add := func(name string) error {
+		for _, t := range topicCatalog {
+			if t.Name == name {
+				if !seen[name] {
+					seen[name] = true
+					ordered = append(ordered, name)
+				}
+				return nil
+			}
+		}
+		return fmt.Errorf("未知主题 %q", name)
+	}
+
+	if preset == "" && len(explicit) == 0 {
+		preset = "minimal"
+	}
+	if preset != "" {
+		found := false
+		for _, p := range presetCatalog {
+			if p.Name == preset {
+				found = true
+				for _, t := range p.Topics {
+					_ = add(t)
+				}
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("未知预设 %q", preset)
+		}
+	}
+	for _, t := range explicit {
+		if err := add(t); err != nil {
+			return nil, err
+		}
+	}
+	return ordered, nil
 }
 
 func generateData(opts generateOpts) (map[string]any, error) {
@@ -166,294 +271,332 @@ func generateData(opts generateOpts) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	resolvedTopics, err := resolveTopicSelection(opts.preset, opts.topics, opts.append)
+	topics, err := resolveTopics(opts.preset, opts.topics)
 	if err != nil {
 		return nil, err
+	}
+	if opts.count <= 0 {
+		opts.count = 10
+	}
+	if strings.TrimSpace(opts.githubAPIBase) == "" {
+		opts.githubAPIBase = "https://api.github.com"
 	}
 
 	markerPath := filepath.Join(absOut, markerFileName)
-	if opts.reset {
-		if err := safeResetDir(absOut, markerPath); err != nil {
-			return nil, err
-		}
-	}
-
-	var marker markerData
-	if opts.append {
-		raw, err := os.ReadFile(markerPath)
-		if err != nil {
-			return nil, fmt.Errorf("--append 要求目标目录已存在 %s 标记: %w", markerFileName, err)
-		}
-		if err := json.Unmarshal(raw, &marker); err != nil {
-			return nil, fmt.Errorf("解析既有标记文件失败: %w", err)
-		}
-	} else {
-		if err := os.MkdirAll(absOut, 0o755); err != nil {
-			return nil, err
-		}
-		marker = markerData{Generator: "eucli-tpl-testdata", Seed: opts.seed, Count: opts.count}
-	}
-
-	batchSuffix := ""
-	if opts.append {
-		batchSuffix = fmt.Sprintf("-b%d", len(marker.Batches)+1)
-	}
-
-	stateDir := filepath.Join(absOut, "data-dir")
-	if err := os.MkdirAll(stateDir, 0o755); err != nil {
-		return nil, err
-	}
-	st, err := loadOrInitState(stateDir, opts.append)
+	marker, err := prepareOutDir(absOut, markerPath, opts.reset, opts.append)
 	if err != nil {
 		return nil, err
 	}
 
-	for _, topic := range resolvedTopics {
-		if err := applyTopic(absOut, st, topic, opts, batchSuffix); err != nil {
+	dataDir := filepath.Join(absOut, "data-dir")
+	presetsDir := filepath.Join(dataDir, "presets")
+	srcRoot := filepath.Join(absOut, "sources")
+	if err := os.MkdirAll(presetsDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(srcRoot, 0o755); err != nil {
+		return nil, err
+	}
+
+	presets := make(map[string]tdPreset)
+	if opts.append {
+		loadExistingPresets(presetsDir, presets)
+	}
+	suffix := batchSuffix(opts.append, len(marker.Batches))
+
+	for _, topic := range topics {
+		if err := applyTopic(topic, absOut, srcRoot, opts, suffix, presets); err != nil {
 			return nil, err
 		}
 	}
 
-	if err := saveState(stateDir, st); err != nil {
+	names, err := persistDataset(dataDir, presetsDir, opts.githubAPIBase, presets)
+	if err != nil {
 		return nil, err
 	}
 
-	marker.Batches = append(marker.Batches, strings.Join(resolvedTopics, "+"))
-	if err := writeJSONFile(markerPath, marker); err != nil {
+	marker.Generator = "eucli-tpl/eucli-testdata-v2"
+	marker.Seed = opts.seed
+	marker.Count = opts.count
+	marker.Batches = append(marker.Batches, strings.Join(topics, "+"))
+	if err := writeJSON(markerPath, marker); err != nil {
 		return nil, err
 	}
 
 	return map[string]any{
 		"outDir":      absOut,
-		"dataDir":     stateDir,
-		"topics":      resolvedTopics,
+		"dataDir":     dataDir,
+		"sourcesDir":  srcRoot,
+		"topics":      topics,
 		"seed":        opts.seed,
-		"presetCount": len(st.presets),
-		"append":      opts.append,
+		"presetCount": len(names),
 	}, nil
 }
 
-func safeResetDir(absOut, markerPath string) error {
-	info, err := os.Stat(absOut)
-	if os.IsNotExist(err) {
-		return nil
+func prepareOutDir(absOut, markerPath string, reset, appendMode bool) (markerData, error) {
+	var marker markerData
+	if reset {
+		if _, err := os.Stat(markerPath); err != nil {
+			return marker, fmt.Errorf("--reset 拒绝清空无 %s 标记的目录：%s", markerFileName, absOut)
+		}
+		if err := os.RemoveAll(absOut); err != nil {
+			return marker, err
+		}
 	}
+	if appendMode {
+		if raw, err := os.ReadFile(markerPath); err == nil {
+			_ = json.Unmarshal(raw, &marker)
+		}
+	}
+	if err := os.MkdirAll(absOut, 0o755); err != nil {
+		return marker, err
+	}
+	return marker, nil
+}
+
+func loadExistingPresets(presetsDir string, dst map[string]tdPreset) {
+	entries, err := os.ReadDir(presetsDir)
 	if err != nil {
-		return err
+		return
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("目标路径不是目录：%s", absOut)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(presetsDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var p tdPreset
+		if json.Unmarshal(raw, &p) == nil && p.Name != "" {
+			dst[p.Name] = p
+		}
 	}
-	if _, err := os.Stat(markerPath); err != nil {
-		return fmt.Errorf("拒绝重置非生成器创建的目录（缺少 %s）：%s", markerFileName, absOut)
-	}
-	return os.RemoveAll(absOut)
 }
 
-func resolveTopicSelection(preset string, extraTopics []string, isAppend bool) ([]string, error) {
-	var selected []string
-	if !isAppend {
-		selected = append(selected, "base-minimal")
+func batchSuffix(appendMode bool, existing int) string {
+	if appendMode && existing > 0 {
+		return fmt.Sprintf("-b%d", existing+1)
 	}
-	if preset != "" {
-		found := false
-		for _, p := range presetCatalog {
-			if p.Name == preset {
-				selected = append(selected, p.Topics...)
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, fmt.Errorf("未知预设 %q", preset)
-		}
-	}
-	selected = append(selected, extraTopics...)
-	if len(selected) == 0 {
-		return nil, fmt.Errorf("请至少指定 --preset 或 --topic")
-	}
-
-	validSet := make(map[string]bool, len(topicCatalog))
-	for _, t := range topicCatalog {
-		validSet[t.Name] = true
-	}
-	seen := make(map[string]bool)
-	dedup := make([]string, 0, len(selected))
-	for _, t := range selected {
-		if !validSet[t] {
-			return nil, fmt.Errorf("未知主题原子 %q", t)
-		}
-		if !seen[t] {
-			seen[t] = true
-			dedup = append(dedup, t)
-		}
-	}
-	return dedup, nil
+	return ""
 }
 
-type generatedState struct {
-	config  map[string]any
-	presets map[string]map[string]any
+func stampPreset(presets map[string]tdPreset, p tdPreset) {
+	p.SchemaVersion = schemaVersion
+	p.Version = 1
+	p.CreatedAt = fixedTimestamp
+	p.UpdatedAt = fixedTimestamp
+	presets[p.Name] = p
 }
 
-func loadOrInitState(stateDir string, isAppend bool) (*generatedState, error) {
-	st := &generatedState{
-		config: map[string]any{
-			"schemaVersion":   1,
-			"version":         1,
-			"maxFiles":        5000,
-			"maxTotalBytes":   104857600,
-			"defaultExcludes": []string{".git", ".hg", ".svn", ".DS_Store", "Thumbs.db"},
-		},
-		presets: map[string]map[string]any{},
-	}
-	if !isAppend {
-		return st, nil
-	}
-	if raw, err := os.ReadFile(filepath.Join(stateDir, "presets.json")); err == nil {
-		var pf struct {
-			Items map[string]map[string]any `json:"items"`
-		}
-		if err := json.Unmarshal(raw, &pf); err != nil {
-			return nil, err
-		}
-		if pf.Items != nil {
-			st.presets = pf.Items
-		}
-	}
-	return st, nil
-}
-
-func applyTopic(absOut string, st *generatedState, topic string, opts generateOpts, suffix string) error {
-	srcBase := filepath.Join(absOut, "sources")
+func applyTopic(topic, absOut, srcRoot string, opts generateOpts, suffix string, presets map[string]tdPreset) error {
 	switch topic {
 	case "base-minimal":
-		baseFile := filepath.Join(srcBase, "base"+suffix, ".gitattributes")
-		if err := writeTextFile(baseFile, "* text=auto eol=lf\n*.ps1 text eol=crlf\n"); err != nil {
-			return err
-		}
-		name := "base-git" + suffix
-		st.presets[name] = map[string]any{
-			"name":        name,
-			"description": "必备基底：标准 Git 换行属性模板",
-			"tags":        []string{"base"},
-			"entries": []any{map[string]any{
-				"id": "gitattributes", "kind": "file", "source": baseFile, "dest": ".gitattributes",
-			}},
-			"version": 1,
-		}
-	case "rich-tree":
-		treeDir := filepath.Join(srcBase, "docs-tree"+suffix)
-		if err := writeTextFile(filepath.Join(treeDir, "README.md"), "# 文档总索引\n"); err != nil {
-			return err
-		}
-		if err := writeTextFile(filepath.Join(treeDir, "guides", "入门指南.md"), "模板起步内容 v1\n"); err != nil {
-			return err
-		}
-		if err := writeTextFile(filepath.Join(treeDir, ".git", "HEAD"), "ref: refs/heads/main\n"); err != nil {
-			return err
-		}
-		if err := writeTextFile(filepath.Join(treeDir, "noise.tmp"), "excluded temp file\n"); err != nil {
-			return err
-		}
-		if err := os.MkdirAll(filepath.Join(treeDir, "empty-dir"), 0o755); err != nil {
-			return err
-		}
-		baseName := "base-git"
-		if _, ok := st.presets[baseName]; !ok {
-			baseName = "base-git" + suffix
-		}
-		name := "repo-showcase" + suffix
-		st.presets[name] = map[string]any{
-			"name":        name,
-			"description": "组合目录树与基底文件的完整初始化骨架",
-			"tags":        []string{"showcase"},
-			"includes":    []string{baseName},
-			"entries": []any{map[string]any{
-				"id": "docs-tree", "kind": "dir", "source": treeDir, "dest": "docs",
-				"exclude": []string{"*.tmp"},
-			}},
-			"version": 1,
-		}
+		return addBaseMinimal(srcRoot, suffix, presets)
+	case "mixed-github":
+		return addMixedGitHub(srcRoot, suffix, presets)
 	case "bulk-random":
-		rng := rand.New(rand.NewSource(opts.seed))
-		bulkDir := filepath.Join(srcBase, "bulk"+suffix)
-		n := opts.count
-		if n <= 0 {
-			n = 16
-		}
-		for i := 0; i < n; i++ {
-			sub := fmt.Sprintf("mod-%02d", rng.Intn(5))
-			p := filepath.Join(bulkDir, sub, fmt.Sprintf("file-%03d.txt", i))
-			body := fmt.Sprintf("seed=%d idx=%d val=%d\n", opts.seed, i, rng.Intn(100000))
-			if err := writeTextFile(p, body); err != nil {
+		return addBulkRandom(srcRoot, opts.seed, opts.count, suffix, presets)
+	case "conflict-sample":
+		return writeConflictSample(absOut)
+	case "broken-source":
+		return writeBrokenSample(absOut, opts.githubAPIBase)
+	}
+	return nil
+}
+
+func addBaseMinimal(srcRoot, suffix string, presets map[string]tdPreset) error {
+	baseDir := filepath.Join(srcRoot, "base"+suffix)
+	if err := os.MkdirAll(filepath.Join(baseDir, "docs"), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "README.md"), []byte("# Base Template\n"), 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "docs", "overview.md"), []byte("# Overview\n"), 0o644); err != nil {
+		return err
+	}
+	stampPreset(presets, tdPreset{
+		Name:        "base-local" + suffix,
+		Description: "本地基础目录模板",
+		Tags:        []string{"base", "local"},
+		Entries: []tdEntry{
+			{ID: "base-dir", SourceType: "local", Kind: "dir", Source: baseDir, Dest: "."},
+		},
+	})
+	return nil
+}
+
+func addMixedGitHub(srcRoot, suffix string, presets map[string]tdPreset) error {
+	localNote := filepath.Join(srcRoot, "local-note"+suffix+".md")
+	if err := os.WriteFile(localNote, []byte("# Local Note\n"), 0o644); err != nil {
+		return err
+	}
+	stampPreset(presets, tdPreset{
+		Name:        "mixed-kit" + suffix,
+		Description: "本地与 GitHub 纯净源码混编预设",
+		Tags:        []string{"github", "mixed"},
+		Entries: []tdEntry{
+			{ID: "loc-note", SourceType: "local", Kind: "file", Source: localNote, Dest: "notes/local-note.md"},
+			{ID: "gh-license", SourceType: "github", Kind: "file", Repo: "acme/kits", Ref: "main", SubPath: "LICENSE", Dest: "LICENSE"},
+			{ID: "gh-base", SourceType: "github", Kind: "dir", Repo: "acme/kits", Ref: "main", SubPath: "go-base", Dest: "src"},
+		},
+	})
+	return nil
+}
+
+func addBulkRandom(srcRoot string, seed int64, count int, suffix string, presets map[string]tdPreset) error {
+	rng := rand.New(rand.NewSource(seed))
+	bulkDir := filepath.Join(srcRoot, "bulk"+suffix)
+	if err := os.MkdirAll(bulkDir, 0o755); err != nil {
+		return err
+	}
+	for i := 0; i < count; i++ {
+		name := fmt.Sprintf("rand-%03d%s", i, suffix)
+		if rng.Intn(2) == 0 {
+			f := filepath.Join(bulkDir, fmt.Sprintf("file-%03d.txt", i))
+			if err := os.WriteFile(f, []byte(fmt.Sprintf("seed=%d idx=%d\n", seed, i)), 0o644); err != nil {
 				return err
 			}
-		}
-		name := "bulk-tree" + suffix
-		st.presets[name] = map[string]any{
-			"name":        name,
-			"description": fmt.Sprintf("种子 %d 确定性批量模板树（%d 文件）", opts.seed, n),
-			"tags":        []string{"bulk"},
-			"entries":     []any{map[string]any{"id": "bulk-dir", "kind": "dir", "source": bulkDir, "dest": "."}},
-			"version":     1,
-		}
-	case "conflict-cases":
-		targetSeed := filepath.Join(absOut, "preseeded-conflict-target"+suffix)
-		if err := writeTextFile(filepath.Join(targetSeed, ".gitattributes"), "# existing user file must never be overwritten\n"); err != nil {
-			return err
-		}
-	case "broken-and-corrupt":
-		brokenData := filepath.Join(absOut, "broken-data")
-		if err := os.MkdirAll(brokenData, 0o755); err != nil {
-			return err
-		}
-		brokenPresets := map[string]any{
-			"schemaVersion": 1,
-			"version":       1,
-			"items": map[string]any{
-				"dangling-pointer": map[string]any{
-					"name": "dangling-pointer",
-					"entries": []any{map[string]any{
-						"kind": "file", "source": filepath.Join(absOut, "nonexistent-template.md"),
-					}},
-					"version": 1,
+			stampPreset(presets, tdPreset{
+				Name:        name,
+				Description: fmt.Sprintf("随机本地预设 %03d", i),
+				Tags:        []string{"stress", "local"},
+				Entries: []tdEntry{
+					{ID: "e1", SourceType: "local", Kind: "file", Source: f, Dest: fmt.Sprintf("file-%03d.txt", i)},
 				},
-			},
-		}
-		if err := writeJSONFile(filepath.Join(brokenData, "presets.json"), brokenPresets); err != nil {
-			return err
-		}
-		corruptData := filepath.Join(absOut, "corrupt-data")
-		if err := os.MkdirAll(corruptData, 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(corruptData, "config.json"), []byte("{corrupt-frozen-sample"), 0o644); err != nil {
-			return err
+			})
+		} else {
+			stampPreset(presets, tdPreset{
+				Name:        name,
+				Description: fmt.Sprintf("随机 GitHub 预设 %03d", i),
+				Tags:        []string{"stress", "github"},
+				Entries: []tdEntry{
+					{ID: "e1", SourceType: "github", Kind: "dir", Repo: fmt.Sprintf("acme/tpl-%02d", i%10), Ref: "main", SubPath: "kit", Dest: "."},
+				},
+			})
 		}
 	}
 	return nil
 }
 
-func saveState(stateDir string, st *generatedState) error {
-	if err := writeJSONFile(filepath.Join(stateDir, "config.json"), st.config); err != nil {
+func writeConflictSample(absOut string) error {
+	target := filepath.Join(absOut, "conflict-target")
+	if err := os.MkdirAll(target, 0o755); err != nil {
 		return err
 	}
-	prEnvelope := map[string]any{"schemaVersion": 1, "version": 1, "items": st.presets}
-	return writeJSONFile(filepath.Join(stateDir, "presets.json"), prEnvelope)
+	return os.WriteFile(filepath.Join(target, "README.md"), []byte("EXISTING_DO_NOT_OVERWRITE\n"), 0o644)
 }
 
-func writeTextFile(path, body string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+func writeBrokenSample(absOut, apiBase string) error {
+	brokenData := filepath.Join(absOut, "broken-data-dir")
+	presetsDir := filepath.Join(brokenData, "presets")
+	if err := os.MkdirAll(presetsDir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(body), 0o644)
+	if err := writeJSON(filepath.Join(brokenData, "config.json"), defaultConfig(apiBase)); err != nil {
+		return err
+	}
+	p := tdPreset{
+		SchemaVersion: schemaVersion,
+		Name:          "broken-preset",
+		Description:   "缺失本地源样本",
+		Version:       1,
+		CreatedAt:     fixedTimestamp,
+		UpdatedAt:     fixedTimestamp,
+		Entries: []tdEntry{
+			{ID: "missing", SourceType: "local", Kind: "file", Source: filepath.Join(absOut, "does-not-exist.txt"), Dest: "x.txt"},
+		},
+	}
+	return writeJSON(filepath.Join(presetsDir, "broken-preset.json"), p)
 }
 
-func writeJSONFile(path string, v any) error {
-	raw, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
+func persistDataset(dataDir, presetsDir, apiBase string, presets map[string]tdPreset) ([]string, error) {
+	if err := writeJSON(filepath.Join(dataDir, "config.json"), defaultConfig(apiBase)); err != nil {
+		return nil, err
+	}
+	if err := writeJSON(filepath.Join(dataDir, "portal.json"), tdPortal{
+		SchemaVersion: schemaVersion,
+		Version:       1,
+		Content:       "# 模板导读\n- `base-local`: 本地基底\n- `mixed-kit`: 双源混编",
+		UpdatedAt:     fixedTimestamp,
+	}); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(presets))
+	for n := range presets {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if err := writeJSON(filepath.Join(presetsDir, n+".json"), presets[n]); err != nil {
+			return nil, err
+		}
+	}
+	if err := writeJSON(filepath.Join(dataDir, "index.json"), buildIndex(presets, names)); err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
+func defaultConfig(apiBase string) tdConfig {
+	return tdConfig{
+		SchemaVersion:    schemaVersion,
+		Version:          1,
+		UpdatedAt:        fixedTimestamp,
+		MaxFiles:         5000,
+		MaxTotalBytes:    100 * 1024 * 1024,
+		MaxDownloadBytes: 100 * 1024 * 1024,
+		GitHubAPIBase:    apiBase,
+		GitHubTimeoutMs:  60000,
+		DefaultExcludes:  []string{".git", ".hg", ".svn", ".DS_Store", "Thumbs.db"},
+	}
+}
+
+func buildIndex(presets map[string]tdPreset, sortedNames []string) tdIndex {
+	entries := make([]tdIndexEntry, 0, len(sortedNames))
+	for _, n := range sortedNames {
+		p := presets[n]
+		loc, gh := 0, 0
+		repoSet := make(map[string]struct{})
+		for _, e := range p.Entries {
+			if e.SourceType == "github" {
+				gh++
+				repoSet[e.Repo] = struct{}{}
+			} else {
+				loc++
+			}
+		}
+		var repos []string
+		for r := range repoSet {
+			repos = append(repos, r)
+		}
+		sort.Strings(repos)
+		entries = append(entries, tdIndexEntry{
+			Name:        p.Name,
+			Description: p.Description,
+			Tags:        p.Tags,
+			Version:     p.Version,
+			LocalCount:  loc,
+			GitHubCount: gh,
+			Repos:       repos,
+			UpdatedAt:   p.UpdatedAt,
+		})
+	}
+	return tdIndex{
+		SchemaVersion: schemaVersion,
+		GeneratedAt:   fixedTimestamp,
+		Entries:       entries,
+	}
+}
+
+func writeJSON(path string, v any) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(raw, '\n'), 0o644)
+	return os.WriteFile(path, buf.Bytes(), 0o644)
 }

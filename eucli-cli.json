@@ -1,7 +1,7 @@
 {
   "id": "eucli-tpl",
   "name": "eucli-tpl",
-  "description": "Pointer-based template preset materialization CLI with strict pre-flight checks (etpl)",
+  "description": "Flat dual-source template materialization CLI with local pointers, clone-free GitHub pure source download, and two-phase zero-overwrite safety (etpl)",
   "versionSource": "version.json",
   "package": {
     "windowsExecutable": "etpl.exe",
@@ -10,6 +10,7 @@
       "docs/README.md",
       "docs/overview.md",
       "docs/presets.md",
+      "docs/github.md",
       "docs/safety.md",
       "docs/usage.md",
       "docs/development.md"

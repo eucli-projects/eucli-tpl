@@ -1,57 +1,55 @@
 package cli
 
 import (
+	"context"
+	"fmt"
 	"strings"
 
 	"eucli-tpl/internal/engine"
 	"eucli-tpl/internal/exitcode"
+	"eucli-tpl/internal/github"
 	"eucli-tpl/internal/model"
 )
 
-func (e *runtimeEnv) runApply(args []string) error {
-	pos, flags, err := parseCommandArgs(
-		args,
-		map[string]bool{
-			"--to":          true,
-			"--on-conflict": true,
-		},
-		map[string]bool{"--dry-run": true},
-	)
-	if err != nil {
-		return err
-	}
-	if len(pos) != 1 {
-		return exitcode.InvalidArg("apply 需要唯一位置参数：<预设名>（运行 `etpl help apply` 查看用法）")
-	}
-	presetName := pos[0]
-
+func (a *appContext) cmdApply(args []string) error {
 	var (
+		positional     []string
 		targetDir      string
 		conflictPolicy = model.ConflictFail
 		dryRun         bool
 	)
-	for _, f := range flags {
-		switch f.Name {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !strings.HasPrefix(arg, "-") {
+			positional = append(positional, arg)
+			continue
+		}
+		name, inline, hasInline := splitFlag(arg)
+		switch name {
 		case "--to":
-			if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
+			v, err := consumeFlagValue(args, &i, name, inline, hasInline)
+			if err != nil {
 				return err
 			}
-			targetDir = f.Value
+			targetDir = v
 		case "--on-conflict":
-			if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
+			v, err := consumeFlagValue(args, &i, name, inline, hasInline)
+			if err != nil {
 				return err
 			}
-			conflictPolicy = f.Value
+			conflictPolicy = v
 		case "--dry-run":
 			dryRun = true
+		default:
+			return exitcode.InvalidArg(fmt.Sprintf("apply 不支持参数 %q", arg))
 		}
 	}
 
-	if strings.TrimSpace(targetDir) == "" {
-		return exitcode.InvalidArg("apply 必须显式指定 --to <目标目录>（拒绝隐式写入当前目录）")
+	if len(positional) != 1 || strings.TrimSpace(targetDir) == "" {
+		return exitcode.InvalidArg("用法：etpl apply <预设名> --to <目标目录> [--on-conflict fail|skip|overwrite] [--dry-run] [--json]")
 	}
 
-	st, err := e.openStore()
+	st, _, err := a.openStore()
 	if err != nil {
 		return err
 	}
@@ -59,21 +57,27 @@ func (e *runtimeEnv) runApply(args []string) error {
 	if err != nil {
 		return err
 	}
-	presets, _, err := st.LoadPresets()
+	preset, err := st.GetPreset(positional[0])
 	if err != nil {
 		return err
 	}
 
-	plan, err := engine.Plan(presets, cfg, presetName, targetDir, conflictPolicy)
+	fetcher := github.NewHTTPFetcher(github.NewAutoTokenResolver())
+	plan, cleanup, err := engine.PrepareAndPlan(context.Background(), preset, cfg, targetDir, conflictPolicy, fetcher)
+	defer cleanup()
 	if err != nil {
 		return err
 	}
 
 	if dryRun {
-		if e.globals.jsonOutput {
-			return e.emitJSON("apply", map[string]any{"dryRun": true, "plan": plan})
+		if a.jsonMode {
+			return a.writeJSON(map[string]any{"dryRun": true, "plan": plan})
 		}
-		printPlan(e, plan, true)
+		_, _ = fmt.Fprintf(a.stdout, "[预演] 预设 %s -> %s（新增 %d，跳过 %d，覆写 %d，共 %d 字节）\n",
+			plan.Preset, plan.TargetDir, plan.CreateCount, plan.SkipCount, plan.OverwriteCount, plan.WriteBytes)
+		for _, f := range plan.Files {
+			_, _ = fmt.Fprintf(a.stdout, "  [%-9s] %s (%d B)\n", f.Action, f.RelPath, f.SizeBytes)
+		}
 		return nil
 	}
 
@@ -81,61 +85,10 @@ func (e *runtimeEnv) runApply(args []string) error {
 	if err != nil {
 		return err
 	}
-
-	if e.globals.jsonOutput {
-		return e.emitJSON("apply", map[string]any{"dryRun": false, "receipt": receipt})
+	if a.jsonMode {
+		return a.writeJSON(map[string]any{"dryRun": false, "receipt": receipt})
 	}
-	printReceipt(e, receipt)
+	_, _ = fmt.Fprintf(a.stdout, "应用完成：%s -> %s（新建目录 %d，写入文件 %d，跳过 %d，覆写 %d，总计 %d 字节）\n",
+		receipt.Preset, receipt.TargetDir, receipt.CreatedDirs, receipt.CreatedCount, receipt.SkippedCount, receipt.OverwrittenCount, receipt.WrittenBytes)
 	return nil
-}
-
-func printPlan(e *runtimeEnv, plan *engine.MaterializePlan, isDryRun bool) {
-	prefix := ""
-	if isDryRun {
-		prefix = "[预演] "
-	}
-	e.outf("%s模板实例化计划：%s\n", prefix, plan.Preset)
-	if plan.Description != "" {
-		e.outf("说明：%s\n", plan.Description)
-	}
-	e.outf("展开链路：%s\n", strings.Join(plan.ResolvedPresets, " -> "))
-	if plan.TargetDir != "" {
-		e.outf("目标目录：%s（冲突策略：%s）\n", plan.TargetDir, plan.ConflictPolicy)
-	}
-	e.outf("汇总：目录 %d 个 ｜ 文件 %d 个（新建 %d / 跳过 %d / 覆写 %d）｜ 预计写入 %d 字节\n",
-		len(plan.Dirs), len(plan.Files), plan.CreateCount, plan.SkipCount, plan.OverwriteCount, plan.WriteBytes)
-	if len(plan.Dirs) > 0 {
-		e.outln("目录明细：")
-		for _, d := range plan.Dirs {
-			e.outf("  [DIR]    %s/\n", d.RelPath)
-		}
-	}
-	if len(plan.Files) > 0 {
-		e.outln("文件明细：")
-		for _, f := range plan.Files {
-			e.outf("  [%s] %s (%d bytes) <- %s\n", strings.ToUpper(f.Action), f.RelPath, f.SizeBytes, f.SourcePath)
-		}
-	}
-}
-
-func printReceipt(e *runtimeEnv, r *engine.ApplyReceipt) {
-	e.outf("初始化完成：%s -> %s\n", r.Preset, r.TargetDir)
-	e.outf("策略：%s ｜ 新建目录 %d 个 ｜ 新建文件 %d 个 ｜ 跳过 %d 个 ｜ 覆写 %d 个 ｜ 共写入 %d 字节\n",
-		r.ConflictPolicy, r.CreatedDirs, r.CreatedCount, r.SkippedCount, r.OverwrittenCount, r.WrittenBytes)
-	printPathList(e, "已跳过已有文件", r.SkippedFiles)
-	printPathList(e, "已显式覆写文件", r.OverwrittenFiles)
-}
-
-func printPathList(e *runtimeEnv, label string, paths []string) {
-	if len(paths) == 0 {
-		return
-	}
-	if len(paths) <= 3 {
-		e.outf("%s：%s\n", label, strings.Join(paths, ", "))
-		return
-	}
-	e.outf("%s（共 %d 项）：\n", label, len(paths))
-	for _, p := range paths {
-		e.outf("  - %s\n", p)
-	}
 }

@@ -4,217 +4,182 @@ import (
 	"fmt"
 	"strings"
 
+	"eucli-tpl/internal/datadir"
 	"eucli-tpl/internal/exitcode"
 	"eucli-tpl/internal/model"
+	"eucli-tpl/internal/store"
 )
 
-func (e *runtimeEnv) runConfig(args []string) error {
-	if len(args) == 0 {
-		return exitcode.InvalidArg("config 需要子命令：show / set / reset（运行 `etpl help config` 查看用法）")
+func (a *appContext) cmdConfig(args []string) error {
+	sub := "show"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = strings.ToLower(args[0])
+		rest = args[1:]
 	}
-	switch args[0] {
+	st, resolved, err := a.openStore()
+	if err != nil {
+		return err
+	}
+	switch sub {
 	case "show":
-		return e.runConfigShow(args[1:])
+		return a.cmdConfigShow(st, resolved, rest)
 	case "set":
-		return e.runConfigSet(args[1:])
+		return a.cmdConfigSet(st, rest)
 	case "reset":
-		return e.runConfigReset(args[1:])
+		return a.cmdConfigReset(st, rest)
 	default:
-		return exitcode.InvalidArg(fmt.Sprintf("未知 config 子命令 %q（可用：show / set / reset）", args[0]))
+		return exitcode.InvalidArg(fmt.Sprintf("config 未知子命令 %q（支持 show / set / reset）", sub))
 	}
 }
 
-func (e *runtimeEnv) runConfigShow(args []string) error {
-	if len(args) > 0 {
-		return exitcode.InvalidArg(fmt.Sprintf("config show 不接受多余参数：%v", args))
-	}
-	st, err := e.openStore()
-	if err != nil {
-		return err
+func (a *appContext) cmdConfigShow(st *store.Store, resolved datadir.Resolved, rest []string) error {
+	if len(rest) > 0 {
+		return exitcode.InvalidArg(fmt.Sprintf("config show 不支持参数 %q", rest[0]))
 	}
 	cfg, err := st.LoadConfig()
 	if err != nil {
 		return err
 	}
-	if e.globals.jsonOutput {
-		return e.emitJSON("config show", map[string]any{"config": cfg, "dataDir": st.Dir})
+	if a.jsonMode {
+		return a.writeJSON(map[string]any{"dataDir": resolved, "config": cfg})
 	}
-	e.outf("数据目录：%s（来源：%s）\n", st.Dir.Path, st.Dir.Source)
-	if st.Dir.IsOverride {
-		e.outln("提示：当前使用显式覆盖的数据目录，而非默认便携目录。")
-	}
-	e.outf("版本：%d\n", cfg.Version)
-	e.outf("maxFiles：%d\n", cfg.MaxFiles)
-	e.outf("maxTotalBytes：%d\n", cfg.MaxTotalBytes)
-	e.outf("defaultExcludes：%s\n", strings.Join(cfg.DefaultExcludes, ", "))
+	_, _ = fmt.Fprintf(a.stdout, "数据目录:          %s（来源：%s）\n", resolved.Path, resolved.Source)
+	_, _ = fmt.Fprintf(a.stdout, "最大文件数:        %d\n", cfg.MaxFiles)
+	_, _ = fmt.Fprintf(a.stdout, "落盘总字节上限:    %d\n", cfg.MaxTotalBytes)
+	_, _ = fmt.Fprintf(a.stdout, "下载体积上限(B):   %d\n", cfg.MaxDownloadBytes)
+	_, _ = fmt.Fprintf(a.stdout, "GitHub API 地址:   %s\n", cfg.GitHubAPIBase)
+	_, _ = fmt.Fprintf(a.stdout, "GitHub 超时(ms):   %d\n", cfg.GitHubTimeoutMs)
+	_, _ = fmt.Fprintf(a.stdout, "默认排除模式:      %s\n", strings.Join(cfg.DefaultExcludes, ", "))
 	return nil
 }
 
-type configSetOpts struct {
-	changed           bool
-	newExcludes       []string
-	excludesSpecified bool
-	clearExcludes     bool
-	expectedVersion   *int64
-	dryRun            bool
+func (a *appContext) cmdConfigSet(st *store.Store, rest []string) error {
+	cfg, err := st.LoadConfig()
+	if err != nil {
+		return err
+	}
+	changed, dryRun, err := parseConfigSetArgs(rest, &cfg)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return exitcode.InvalidArg("config set 未指定任何配置项")
+	}
+	saved, err := st.SaveConfig(cfg, dryRun)
+	if err != nil {
+		return err
+	}
+	if a.jsonMode {
+		return a.writeJSON(map[string]any{"dryRun": dryRun, "config": saved})
+	}
+	if dryRun {
+		_, _ = fmt.Fprintln(a.stdout, "[预演] 全局配置校验通过")
+		return nil
+	}
+	_, _ = fmt.Fprintln(a.stdout, "已更新全局便携配置")
+	return nil
 }
 
-func parseConfigSetFlags(args []string, cfg *model.Config) (configSetOpts, error) {
-	var opts configSetOpts
-	pos, flags, err := parseCommandArgs(
-		args,
-		map[string]bool{
-			"--max-files":        true,
-			"--max-total-bytes":  true,
-			"--default-exclude":  true,
-			"--expected-version": true,
-		},
-		map[string]bool{
-			"--dry-run":                true,
-			"--clear-default-excludes": true,
-		},
-	)
-	if err != nil {
-		return opts, err
-	}
-	if len(pos) > 0 {
-		return opts, exitcode.InvalidArg(fmt.Sprintf("config set 不接受位置参数：%v", pos))
-	}
-	for _, f := range flags {
-		if err := applyParsedConfigFlag(f, cfg, &opts); err != nil {
-			return opts, err
+func parseConfigSetArgs(rest []string, cfg *model.Config) (bool, bool, error) {
+	changed := false
+	dryRun := false
+	for i := 0; i < len(rest); i++ {
+		name, inline, hasInline := splitFlag(rest[i])
+		switch name {
+		case "--dry-run":
+			dryRun = true
+		case "--max-files", "--max-total-bytes", "--max-download-bytes", "--github-api-base", "--github-timeout-ms", "--add-exclude", "--remove-exclude":
+			raw, err := consumeFlagValue(rest, &i, name, inline, hasInline)
+			if err != nil {
+				return false, false, err
+			}
+			if err := applyConfigFlag(cfg, name, raw); err != nil {
+				return false, false, err
+			}
+			changed = true
+		default:
+			return false, false, exitcode.InvalidArg(fmt.Sprintf("config set 不支持参数 %q", rest[i]))
 		}
 	}
-	return opts, nil
+	return changed, dryRun, nil
 }
 
-func applyParsedConfigFlag(f parsedFlag, cfg *model.Config, opts *configSetOpts) error {
-	switch f.Name {
-	case "--dry-run":
-		opts.dryRun = true
-	case "--clear-default-excludes":
-		opts.clearExcludes = true
-		opts.changed = true
+func applyConfigFlag(cfg *model.Config, name, raw string) error {
+	switch name {
 	case "--max-files":
-		v, err := parseIntFlag(f.Name, f.Value)
+		v, err := parseIntFlag(raw, name)
 		if err != nil {
 			return err
 		}
 		cfg.MaxFiles = v
-		opts.changed = true
 	case "--max-total-bytes":
-		v, err := parseInt64Flag(f.Name, f.Value)
+		v, err := parseInt64Flag(raw, name)
 		if err != nil {
 			return err
 		}
 		cfg.MaxTotalBytes = v
-		opts.changed = true
-	case "--default-exclude":
-		if _, err := requireNonEmptyFlagVal(f.Name, f.Value); err != nil {
-			return err
-		}
-		opts.newExcludes = append(opts.newExcludes, f.Value)
-		opts.excludesSpecified = true
-		opts.changed = true
-	case "--expected-version":
-		v, err := parseExpectedVersion(f.Value)
+	case "--max-download-bytes":
+		v, err := parseInt64Flag(raw, name)
 		if err != nil {
 			return err
 		}
-		opts.expectedVersion = v
+		cfg.MaxDownloadBytes = v
+	case "--github-api-base":
+		cfg.GitHubAPIBase = strings.TrimSpace(raw)
+	case "--github-timeout-ms":
+		v, err := parseIntFlag(raw, name)
+		if err != nil {
+			return err
+		}
+		cfg.GitHubTimeoutMs = v
+	case "--add-exclude":
+		cfg.DefaultExcludes = appendUniqueExclude(cfg.DefaultExcludes, raw)
+	case "--remove-exclude":
+		cfg.DefaultExcludes = removeExclude(cfg.DefaultExcludes, raw)
 	}
 	return nil
 }
 
-func (e *runtimeEnv) runConfigSet(args []string) error {
-	st, err := e.openStore()
-	if err != nil {
-		return err
-	}
-	cfg, err := st.LoadConfig()
-	if err != nil {
-		return err
-	}
-	opts, err := parseConfigSetFlags(args, &cfg)
-	if err != nil {
-		return err
-	}
-	if opts.excludesSpecified && opts.clearExcludes {
-		return exitcode.InvalidArg("--default-exclude 与 --clear-default-excludes 互斥")
-	}
-	if !opts.changed {
-		return exitcode.InvalidArg("config set 至少需要指定一个待修改的配置项")
-	}
-	if opts.excludesSpecified {
-		cfg.DefaultExcludes = opts.newExcludes
-	} else if opts.clearExcludes {
-		cfg.DefaultExcludes = []string{}
-	}
-
-	saved, err := st.SaveConfig(cfg, opts.expectedVersion, opts.dryRun)
-	if err != nil {
-		return err
-	}
-	if e.globals.jsonOutput {
-		return e.emitJSON("config set", map[string]any{"dryRun": opts.dryRun, "config": saved})
-	}
-	if opts.dryRun {
-		e.outf("[预演] 配置校验通过（目标版本：%d），未写入磁盘。\n", saved.Version)
-		return nil
-	}
-	e.outf("配置已更新（版本：%d，目录：%s）。\n", saved.Version, st.Dir.Path)
-	return nil
-}
-
-func (e *runtimeEnv) runConfigReset(args []string) error {
-	pos, flags, err := parseCommandArgs(
-		args,
-		map[string]bool{"--expected-version": true},
-		map[string]bool{"--yes": true, "--dry-run": true},
-	)
-	if err != nil {
-		return err
-	}
-	if len(pos) > 0 {
-		return exitcode.InvalidArg(fmt.Sprintf("config reset 不接受位置参数：%v", pos))
-	}
-	var (
-		yes             bool
-		dryRun          bool
-		expectedVersion *int64
-	)
-	for _, f := range flags {
-		switch f.Name {
-		case "--yes":
-			yes = true
-		case "--dry-run":
-			dryRun = true
-		case "--expected-version":
-			v, err := parseExpectedVersion(f.Value)
-			if err != nil {
-				return err
-			}
-			expectedVersion = v
+func appendUniqueExclude(list []string, pat string) []string {
+	for _, x := range list {
+		if x == pat {
+			return list
 		}
 	}
-	if !yes && !dryRun {
-		return exitcode.InvalidArg("重置全局配置具有破坏性，请显式传入 --yes 确认（或先使用 --dry-run 预演）")
+	return append(list, pat)
+}
+
+func removeExclude(list []string, pat string) []string {
+	out := make([]string, 0, len(list))
+	for _, x := range list {
+		if x != pat {
+			out = append(out, x)
+		}
 	}
-	st, err := e.openStore()
+	return out
+}
+
+func (a *appContext) cmdConfigReset(st *store.Store, rest []string) error {
+	dryRun := false
+	for _, arg := range rest {
+		if arg == "--dry-run" {
+			dryRun = true
+			continue
+		}
+		return exitcode.InvalidArg(fmt.Sprintf("config reset 不支持参数 %q", arg))
+	}
+	saved, err := st.ResetConfig(dryRun)
 	if err != nil {
 		return err
 	}
-	saved, err := st.ResetConfig(expectedVersion, dryRun)
-	if err != nil {
-		return err
-	}
-	if e.globals.jsonOutput {
-		return e.emitJSON("config reset", map[string]any{"dryRun": dryRun, "config": saved})
+	if a.jsonMode {
+		return a.writeJSON(map[string]any{"dryRun": dryRun, "config": saved})
 	}
 	if dryRun {
-		e.outf("[预演] 将重置为默认配置（目标版本：%d），未写入磁盘。\n", saved.Version)
+		_, _ = fmt.Fprintln(a.stdout, "[预演] 将恢复默认配置")
 		return nil
 	}
-	e.outf("配置已重置为默认值（版本：%d）。\n", saved.Version)
+	_, _ = fmt.Fprintln(a.stdout, "已恢复默认便携配置")
 	return nil
 }

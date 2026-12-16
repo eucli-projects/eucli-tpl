@@ -22,36 +22,34 @@ func TestGeneratorDeterminismAppendResetAndOutGuard(t *testing.T) {
 	}
 	t.Setenv("ETPL_DATA_DIR", "")
 
-	// Determinism: identical seed produces byte-identical generated source files.
 	outA := filepath.Join(t.TempDir(), "run-a")
 	outB := filepath.Join(t.TempDir(), "run-b")
-	if _, err := generateData(generateOpts{outDir: outA, preset: "stress", seed: 7777, count: 12}); err != nil {
+	if _, err := generateData(generateOpts{outDir: outA, preset: "stress", seed: 2026, count: 10}); err != nil {
 		t.Fatalf("generate A failed: %v", err)
 	}
-	if _, err := generateData(generateOpts{outDir: outB, preset: "stress", seed: 7777, count: 12}); err != nil {
+	if _, err := generateData(generateOpts{outDir: outB, preset: "stress", seed: 2026, count: 10}); err != nil {
 		t.Fatalf("generate B failed: %v", err)
 	}
-	matchesA, _ := filepath.Glob(filepath.Join(outA, "sources", "bulk", "mod-*", "file-000.txt"))
-	matchesB, _ := filepath.Glob(filepath.Join(outB, "sources", "bulk", "mod-*", "file-000.txt"))
-	if len(matchesA) != 1 || len(matchesB) != 1 {
-		t.Fatalf("expected deterministic file-000.txt placement: A=%v B=%v", matchesA, matchesB)
+	rawA, err := os.ReadFile(filepath.Join(outA, "data-dir", "index.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	rawA, _ := os.ReadFile(matchesA[0])
-	rawB, _ := os.ReadFile(matchesB[0])
+	rawB, err := os.ReadFile(filepath.Join(outB, "data-dir", "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !bytes.Equal(rawA, rawB) {
-		t.Fatalf("non-deterministic content for identical seed")
+		t.Fatalf("non-deterministic index.json for identical seed")
 	}
 
-	// Append creates non-colliding suffix preset.
-	summary, err := generateData(generateOpts{outDir: outA, topics: []string{"rich-tree"}, seed: 7777, append: true})
+	summary, err := generateData(generateOpts{outDir: outA, topics: []string{"mixed-github"}, seed: 2026, append: true})
 	if err != nil {
 		t.Fatalf("append failed: %v", err)
 	}
-	if summary["presetCount"].(int) < 3 {
-		t.Fatalf("expected appended presetCount >= 3, got %v", summary["presetCount"])
+	if summary["presetCount"].(int) <= 11 {
+		t.Fatalf("expected appended preset count > 11, got %v", summary["presetCount"])
 	}
 
-	// Reset refuses unmarked directory, succeeds on marked directory.
 	unmarked := t.TempDir()
 	if _, err := generateData(generateOpts{outDir: unmarked, preset: "minimal", reset: true}); err == nil {
 		t.Fatal("expected reset refusal on unmarked dir")

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"flag"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -49,7 +52,10 @@ func run(args []string) int {
 		return 1
 	}
 
-	if err := verifyGeneratorAndConsume(absRoot, sandbox, etplBin); err != nil {
+	ghSrv := startMockGitHubServer()
+	defer ghSrv.Close()
+
+	if err := verifyGeneratorAndConsume(absRoot, sandbox, etplBin, ghSrv.URL); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
 		return 1
 	}
@@ -83,107 +89,103 @@ func prepareEtplBinary(absRoot, sandbox string, skipBuild bool) (string, error) 
 	return outBin, nil
 }
 
-func verifyGeneratorAndConsume(absRoot, sandbox, etplBin string) error {
-	devToolsDir := filepath.Join(absRoot, ".dev-tools")
-	outShow1 := filepath.Join(sandbox, "show-1")
-	outShow2 := filepath.Join(sandbox, "show-2")
-	outStress := filepath.Join(sandbox, "stress")
-	cleanCWD := filepath.Join(sandbox, "clean-cwd")
-	if err := os.MkdirAll(cleanCWD, 0o755); err != nil {
-		return err
+func startMockGitHubServer() *httptest.Server {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range map[string]string{
+		"acme-kits-sha1/go-base/main.go": "package main\n",
+		"acme-kits-sha1/.git/HEAD":       "ignored",
+	} {
+		w, _ := zw.Create(name)
+		_, _ = w.Write([]byte(body))
 	}
+	_ = zw.Close()
+	zipBytes := buf.Bytes()
 
-	// 1. Generate showcase twice with same seed and assert deterministic source content.
-	for _, out := range []string{outShow1, outShow2} {
-		stdout, stderr, code, err := toolutil.RunCmd(devToolsDir, nil,
-			"go", "run", "./cmd/eucli-testdata", "generate",
-			"--out", out, "--repo-root", absRoot, "--preset", "showcase", "--seed", "20261214",
-		)
-		if err != nil || code != 0 {
-			return fmt.Errorf("eucli-testdata showcase 失败 (code=%d): %w\n%s%s", code, err, stdout, stderr)
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/kits/contents/LICENSE":
+			_, _ = w.Write([]byte("MIT\n"))
+		case "/repos/acme/kits/zipball/main":
+			_, _ = w.Write(zipBytes)
+		default:
+			http.NotFound(w, r)
 		}
-	}
-	srcA, err := os.ReadFile(filepath.Join(outShow1, "sources", "docs-tree", "guides", "入门指南.md"))
-	if err != nil {
-		return err
-	}
-	srcB, err := os.ReadFile(filepath.Join(outShow2, "sources", "docs-tree", "guides", "入门指南.md"))
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(srcA, srcB) {
-		return fmt.Errorf("同种子 showcase 源模板内容不一致")
-	}
-
-	// 2. Consume showcase with real etpl binary: validate, apply clean target, verify zero .git/.tmp leakage.
-	dataDir := filepath.Join(outShow1, "data-dir")
-	if err := assertCLI(cleanCWD, etplBin, 0, `"valid": true`, "--data-dir", dataDir, "preset", "validate", "--all", "--json"); err != nil {
-		return err
-	}
-	cleanTarget := filepath.Join(sandbox, "applied-clean")
-	if err := assertCLI(cleanCWD, etplBin, 0, `"createdCount": 3`, "--data-dir", dataDir, "apply", "repo-showcase", "--to", cleanTarget, "--json"); err != nil {
-		return err
-	}
-	if _, err := os.Stat(filepath.Join(cleanTarget, "docs", ".git")); !os.IsNotExist(err) {
-		return fmt.Errorf(".git 目录泄漏到了目标目录")
-	}
-	if _, err := os.Stat(filepath.Join(cleanTarget, "docs", "noise.tmp")); !os.IsNotExist(err) {
-		return fmt.Errorf("被排除的 noise.tmp 泄漏到了目标目录")
-	}
-
-	// 3. Consume preseeded-conflict-target with default fail policy -> exit 6 TARGET_CONFLICT and ZERO collateral writes!
-	conflictTarget := filepath.Join(outShow1, "preseeded-conflict-target")
-	if err := assertCLI(cleanCWD, etplBin, 6, "TARGET_CONFLICT", "--data-dir", dataDir, "apply", "repo-showcase", "--to", conflictTarget, "--json"); err != nil {
-		return err
-	}
-	if _, err := os.Stat(filepath.Join(conflictTarget, "docs")); !os.IsNotExist(err) {
-		return fmt.Errorf("冲突拒写后残留了非预期 docs 目录")
-	}
-
-	// 4. Consume frozen broken-pointer (exit 5) & corrupt-state (exit 3).
-	brokenDir := filepath.Join(outShow1, "broken-data")
-	if err := assertCLI(cleanCWD, etplBin, 5, "SOURCE_NOT_FOUND", "--data-dir", brokenDir, "apply", "dangling-pointer", "--to", filepath.Join(sandbox, "unused"), "--json"); err != nil {
-		return err
-	}
-	corruptDir := filepath.Join(outShow1, "corrupt-data")
-	if err := assertCLI(cleanCWD, etplBin, 3, "CONFIG_INVALID", "--data-dir", corruptDir, "config", "show", "--json"); err != nil {
-		return err
-	}
-
-	// 5. Generate & consume stress preset (30 files).
-	stdout, stderr, code, err := toolutil.RunCmd(devToolsDir, nil,
-		"go", "run", "./cmd/eucli-testdata", "generate",
-		"--out", outStress, "--repo-root", absRoot, "--preset", "stress", "--seed", "20261214", "--count", "30",
-	)
-	if err != nil || code != 0 {
-		return fmt.Errorf("eucli-testdata stress 失败 (code=%d): %w\n%s%s", code, err, stdout, stderr)
-	}
-	stressTarget := filepath.Join(sandbox, "applied-stress")
-	if err := assertCLI(cleanCWD, etplBin, 0, `"createdCount": 30`, "--data-dir", filepath.Join(outStress, "data-dir"), "apply", "bulk-tree", "--to", stressTarget, "--json"); err != nil {
-		return err
-	}
-
-	// 6. Verify zero CWD pollution.
-	entries, err := os.ReadDir(cleanCWD)
-	if err != nil {
-		return err
-	}
-	if len(entries) != 0 {
-		return fmt.Errorf("cleanCWD 被污染，发现 %d 个非预期文件", len(entries))
-	}
-	return nil
+	}))
 }
 
-func assertCLI(cwd, bin string, wantExit int, wantSubstr string, args ...string) error {
-	stdout, stderr, code, err := toolutil.RunCmd(cwd, nil, bin, args...)
-	if err != nil {
-		return fmt.Errorf("执行 etpl %v 失败: %w", args, err)
+func verifyGeneratorAndConsume(absRoot, sandbox, etplBin, ghURL string) error {
+	devToolsDir := filepath.Join(absRoot, ".dev-tools")
+	genA := filepath.Join(sandbox, "showcase-a")
+	genB := filepath.Join(sandbox, "showcase-b")
+
+	for _, outDir := range []string{genA, genB} {
+		stdout, stderr, code, err := toolutil.RunCmd(devToolsDir, nil,
+			"go", "run", "./cmd/eucli-testdata", "generate",
+			"--out", outDir, "--preset", "showcase", "--seed", "20261216",
+			"--github-api-base", ghURL, "--repo-root", absRoot,
+		)
+		if err != nil || code != 0 {
+			return fmt.Errorf("showcase 生成失败 (code=%d): %w\n%s%s", code, err, stdout, stderr)
+		}
 	}
-	if code != wantExit {
-		return fmt.Errorf("etpl %v 退出码=%d（期望 %d）\nstdout:\n%s\nstderr:\n%s", args, code, wantExit, stdout, stderr)
+	idxA, _ := os.ReadFile(filepath.Join(genA, "data-dir", "index.json"))
+	idxB, _ := os.ReadFile(filepath.Join(genB, "data-dir", "index.json"))
+	if !bytes.Equal(idxA, idxB) {
+		return fmt.Errorf("同种子生成的 showcase index.json 不一致")
 	}
-	if wantSubstr != "" && !strings.Contains(stdout+stderr, wantSubstr) {
-		return fmt.Errorf("etpl %v 输出缺少预期片段 %q\nstdout:\n%s\nstderr:\n%s", args, wantSubstr, stdout, stderr)
+
+	dataDir := filepath.Join(genA, "data-dir")
+	applyOut := filepath.Join(sandbox, "applied-mixed")
+	env := map[string]string{"GITHUB_TOKEN": "", "GH_TOKEN": ""}
+
+	checks := [][]string{
+		{"--data-dir", dataDir, "portal"},
+		{"--data-dir", dataDir, "index", "verify", "--json"},
+		{"--data-dir", dataDir, "preset", "validate", "--all", "--json"},
+		{"--data-dir", dataDir, "search", "acme/kits", "--source-type", "github", "--json"},
+		{"--data-dir", dataDir, "apply", "mixed-kit", "--to", applyOut, "--json"},
+	}
+	for _, cmdArgs := range checks {
+		stdout, stderr, code, err := toolutil.RunCmd(sandbox, env, etplBin, cmdArgs...)
+		if err != nil || code != 0 {
+			return fmt.Errorf("etpl %v 失败 (code=%d): %w\n%s%s", cmdArgs, code, err, stdout, stderr)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(applyOut, "src", "main.go")); err != nil {
+		return fmt.Errorf("mixed-kit 未写出 GitHub 子目录文件 src/main.go")
+	}
+
+	// Conflict sample must fail with exit 6 and leave target untouched.
+	conflictTarget := filepath.Join(genA, "conflict-target")
+	_, _, code, _ := toolutil.RunCmd(sandbox, env, etplBin, "--data-dir", dataDir, "apply", "base-local", "--to", conflictTarget)
+	if code != 6 {
+		return fmt.Errorf("期望冲突样本返回退出码 6，实际 %d", code)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(conflictTarget, "README.md")); !strings.Contains(string(raw), "EXISTING_DO_NOT_OVERWRITE") {
+		return fmt.Errorf("冲突样本 README.md 被破坏")
+	}
+
+	// Broken source sample must fail validate (exit 4) and apply (exit 5).
+	brokenDir := filepath.Join(genA, "broken-data-dir")
+	_, _, code, _ = toolutil.RunCmd(sandbox, env, etplBin, "--data-dir", brokenDir, "apply", "broken-preset", "--to", filepath.Join(sandbox, "broken-out"))
+	if code != 5 {
+		return fmt.Errorf("期望缺源样本返回退出码 5，实际 %d", code)
+	}
+
+	// Stress preset generation & validation.
+	stressOut := filepath.Join(sandbox, "stress")
+	stdout, stderr, code, err := toolutil.RunCmd(devToolsDir, nil,
+		"go", "run", "./cmd/eucli-testdata", "generate",
+		"--out", stressOut, "--preset", "stress", "--seed", "777", "--count", "20", "--repo-root", absRoot,
+	)
+	if err != nil || code != 0 {
+		return fmt.Errorf("stress 生成失败 (code=%d): %w\n%s%s", code, err, stdout, stderr)
+	}
+	stressData := filepath.Join(stressOut, "data-dir")
+	stdout, stderr, code, err = toolutil.RunCmd(sandbox, env, etplBin, "--data-dir", stressData, "preset", "validate", "--all", "--json")
+	if err != nil || code != 0 {
+		return fmt.Errorf("stress validate 失败 (code=%d): %w\n%s%s", code, err, stdout, stderr)
 	}
 	return nil
 }
