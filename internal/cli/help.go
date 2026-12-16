@@ -4,48 +4,22 @@ import (
 	"fmt"
 
 	euclitpl "eucli-tpl"
-	"eucli-tpl/internal/exitcode"
 )
 
-func (e *runtimeEnv) runHelp(args []string) int {
-	if len(args) == 0 {
-		e.out(rootHelp())
-		return exitcode.OK
-	}
-	return e.showCommandHelp(args[0], args[1:])
-}
-
-func (e *runtimeEnv) showCommandHelp(cmd string, _ []string) int {
-	switch cmd {
-	case "help":
-		e.out(rootHelp())
-	case "apply":
-		e.out(applyHelp())
-	case "preset":
-		e.out(presetHelp())
-	case "config":
-		e.out(configHelp())
-	case "guide":
-		e.out(guideHelp())
-	case "version":
-		e.out(versionHelp())
-	default:
-		return e.fail(exitcode.InvalidArg(fmt.Sprintf("未知命令 %q（运行 `etpl --help` 查看可用命令）", cmd)))
-	}
-	return exitcode.OK
-}
-
-func rootHelp() string {
-	return fmt.Sprintf(`etpl %s - 指针式模板预设安全实例化 CLI（eucli-tpl）
+func mainHelpText() string {
+	return fmt.Sprintf(`etpl %s - 本地路径与 GitHub 纯净源码模板安全实例化 CLI（eucli-tpl）
 
 用法:
   etpl [全局选项] <命令> [子命令] [参数...]
 
 命令:
-  apply     写前全量严检，按具名预设将源模板读出并写入指定目标目录
-  preset    管理模板预设指针清单（list / show / set / patch / add-entry / remove-entry / remove / validate）
-  config    管理全局便携配置与默认排除规则（show / set / reset）
-  guide     阅读内嵌多主题体系指南与安全落盘契约（无参数列目录 / <主题名> / all）
+  apply     写前全量严检，按平级预设将本地或 GitHub 纯净源码安全落盘到目标目录
+  portal    查看或编辑自定义顶层导读目录（show / set / clear）
+  preset    管理平级双源预设（list / show / set / patch / add-entry / remove-entry / remove / validate）
+  search    跨本地路径与 GitHub 仓库条目执行检索
+  index     查看、校验或重建派生 JSON 索引（show / verify / rebuild）
+  config    管理全局便携配置、安全上限与默认排除规则（show / set / reset）
+  guide     阅读内嵌多主题体系指南（无参数列目录 / <主题名> / all）
   version   输出当前版本号
   help      查看命令操作手册
 
@@ -57,122 +31,111 @@ func rootHelp() string {
 
 退出码:
   0  成功
-  1  通用/内部 I/O 错误（INTERNAL_ERROR）
-  2  参数或合法性错误（INVALID_ARGUMENT / VALIDATION_FAILED / TARGET_INVALID / SOURCE_TARGET_OVERLAP）
-  3  配置或数据目录错误（DATA_DIR_INVALID / CONFIG_INVALID）
-  4  源模板异常或超限（SOURCE_INVALID / SOURCE_READ_FAILED / SOURCE_LIMIT_EXCEEDED）
+  1  内部 I/O 错误（INTERNAL_ERROR）
+  2  参数或路径非法（INVALID_ARGUMENT / VALIDATION_FAILED / TARGET_INVALID / SOURCE_TARGET_OVERLAP）
+  3  配置、数据目录或索引错误（DATA_DIR_INVALID / CONFIG_INVALID / INDEX_OUT_OF_SYNC）
+  4  源异常、下载失败、鉴权失败或超限（SOURCE_INVALID / GITHUB_AUTH_FAILED / GITHUB_FETCH_FAILED / SOURCE_LIMIT_EXCEEDED）
   5  目标预设或源路径不存在（PRESET_NOT_FOUND / SOURCE_NOT_FOUND / GUIDE_NOT_FOUND）
-  6  冲突拦截（TARGET_CONFLICT / PLAN_CONFLICT / VERSION_CONFLICT / PRESET_IN_USE）
+  6  冲突拦截（TARGET_CONFLICT / PLAN_CONFLICT / VERSION_CONFLICT）
 
 查看详情:
-  etpl help <命令>    例如  etpl help apply
-  etpl guide          查看指针心智、两阶段预检与零覆盖契约
+  etpl help <命令>    例如  etpl help preset
+  etpl portal         查看维护好的顶层模板导读目录
+  etpl guide          查看指针心智、GitHub 纯净下载与两阶段安全契约
 `, euclitpl.Version())
 }
 
-func applyHelp() string {
-	return `etpl apply - 按具名预设严格预检并将源模板写入指定目录
+func helpFor(topic string) (string, bool) {
+	switch topic {
+	case "":
+		return mainHelpText(), true
+	case "apply":
+		return `etpl apply - 写前严检并安全落盘模板预设
 
 用法:
-  etpl apply <预设名> --to <目标目录> [选项]
+  etpl apply <预设名> --to <目标目录> [--on-conflict fail|skip|overwrite] [--dry-run] [--json]
 
-选项:
-  --to <DIR>                         必填：显式指定目标输出目录
-  --on-conflict <fail|skip|overwrite>
-                                     同名文件冲突策略（默认 fail：发现任一冲突立即拒写且零改动）
-  --dry-run                          执行完整阶段 1 预检并展示写入计划，零落盘
-  --json                             输出结构化 JSON
-
-示例:
-  etpl apply repo-skeleton --to E:\work\new-repo --dry-run
-  etpl apply repo-skeleton --to E:\work\new-repo
-  etpl apply repo-skeleton --to E:\work\existing-repo --on-conflict skip
-`
-}
-
-func presetHelp() string {
-	return `etpl preset - 管理模板预设指针清单（只记路径指针，绝不囤积副本）
+说明:
+  含 GitHub 条目时自动免 git clone 下载纯净文件或源码包至隔离临时区，与本地源一并
+  进入阶段 1 全量预检（缺源、越界、重叠与已有文件冲突），全部通过后再阶段 2 干净落盘；
+  默认零静默覆盖（--on-conflict fail），结束后自动清理临时区。
+`, true
+	case "portal":
+		return `etpl portal - 管理自定义顶层导读目录
 
 用法:
-  etpl preset list [--tag <TAG>] [--json]
-  etpl preset show <名称> [--resolved] [--json]
-  etpl preset set <名称> (--file <PATH|-> | 快捷参数...) [--expected-version N] [--allow-missing-source] [--dry-run] [--json]
-  etpl preset patch <名称> [增量参数...] [--expected-version N] [--dry-run] [--json]
-  etpl preset add-entry <名称> --source <PATH> [条目参数...] [--expected-version N] [--allow-missing-source] [--dry-run] [--json]
+  etpl portal [show] [--raw] [--json]
+  etpl portal set (--content <TEXT> | --content-file <PATH|-> | --spec-file <PATH|->) [--expected-version N] [--dry-run] [--json]
+  etpl portal clear [--expected-version N] [--dry-run] [--json]
+`, true
+	case "preset":
+		return `etpl preset - 管理平级双源模板预设（无嵌套，只记指针不囤副本）
+
+用法:
+  etpl preset list [--source-type local|github] [--tag <TAG>] [--json]
+  etpl preset show <名称> [--json]
+  etpl preset set <名称> (--spec-file <PATH|-> | --file <PATH|-> | 快捷参数...) [--expected-version N] [--allow-missing-source] [--dry-run] [--json]
+  etpl preset patch <名称> [--desc <TEXT>] [--add-tag <T>] [--remove-tag <T>] [--expected-version N] [--dry-run] [--json]
+  etpl preset add-entry <名称> (--source <PATH> | --github <owner/repo>) [条目参数...] [--expected-version N] [--allow-missing-source] [--dry-run] [--json]
   etpl preset remove-entry <名称> --entry-id <ID> [--expected-version N] [--dry-run] [--json]
-  etpl preset remove <名称> [--expected-version N] [--force] [--dry-run] [--json]
+  etpl preset remove <名称> [--expected-version N] [--dry-run] [--json]
   etpl preset validate [<名称> | --all] [--json]
 
-set 快捷参数（整包覆写，与 --file 互斥；单值参数禁止重复传入）:
-  --source <PATH>            指向源文件或源目录的路径（自动规范化为绝对路径）
-  --kind <file|dir>          源类型（省略时根据本地路径自动探测；注：--file JSON 内 entries[].kind 必填）
-  --dest <RELPATH>           映射到目标目录内的相对路径（文件默认取源文件名，目录默认 .）
-  --entry-id <ID>            条目自定义标识
-  --exclude <PATTERN>        目录扫描附加排除模式（可重复）
-  --no-default-excludes      禁用全局默认排除规则（.git / .DS_Store 等）
-  --include <预设名>          引用子预设组合复用（可重复）
-  --desc <TEXT>              预设简介
-  --tag <TAG>                预设标签（可重复）
+本地条目参数:
+  --source <PATH>        本地源文件或目录路径（自动规范化为绝对路径）
+  --kind <file|dir>      本地源省略时自动探测
 
-通用寄存器选项（同时适用 --file 与快捷参数）:
-  --allow-missing-source     登记时允许源路径暂不存在（apply 时仍强制校验）
+GitHub 纯净源参数（零 git clone，私有仓自动复用本机 gh 登录态）:
+  --github <owner/repo>  GitHub 仓库标识（如 noelle-silva/templates）
+  --ref <REF>            可选分支名、标签名或提交 SHA（默认仓库主分支）
+  --subpath <PATH>       仓库内相对路径（--kind file 必填；--kind dir 留空表示整仓）
+  --kind <file|dir>      条目类型（--github 省略时默认为 dir）
 
-patch 增量参数（仅修改元信息/标签/组合引用，保留现有条目）:
-  --desc <TEXT>              更新预设简介
-  --add-tag <TAG>            追加标签（可重复）
-  --remove-tag <TAG>         移除标签（可重复）
-  --add-include <预设名>     追加引用子预设（可重复）
-  --remove-include <预设名>  移除引用子预设（可重复）
-
-示例:
-  etpl preset set git-base --source E:\templates\base\.gitattributes
-  etpl preset add-entry git-base --source E:\templates\base\.editorconfig --entry-id editorconfig
-  etpl preset set full-repo --file preset.json
-  etpl preset validate --all
-`
-}
-
-func configHelp() string {
-	return `etpl config - 管理便携全局配置与安全护栏
+通用条目参数:
+  --dest <RELPATH>       目标目录内相对落点（文件默认取源文件名，目录默认 .）
+  --entry-id <ID>        条目自定义标识
+  --exclude <PATTERN>    附加排除模式（可重复）
+  --no-default-excludes  禁用全局默认排除规则
+`, true
+	case "search":
+		return `etpl search - 跨本地路径与 GitHub 仓库条目检索预设
 
 用法:
-  etpl config show [--json]
-  etpl config set [选项] [--expected-version N] [--dry-run] [--json]
-  etpl config reset --yes [--expected-version N] [--dry-run] [--json]
+  etpl search <关键词> [--source-type local|github] [--tag <TAG>] [--case-sensitive] [--limit N] [--json]
+`, true
+	case "index":
+		return `etpl index - 管理派生 JSON 索引（index.json）
 
-set 选项:
-  --max-files <N>               单次实例化的最大文件数上限（默认 5000）
-  --max-total-bytes <N>         单次实例化的最大总字节数上限（默认 104857600）
-  --default-exclude <PATTERN>   重置并设置全局默认排除列表（可重复）
-  --clear-default-excludes      清空全局默认排除列表
+用法:
+  etpl index [show] [--json]
+  etpl index verify [--json]
+  etpl index rebuild [--json]
+`, true
+	case "config":
+		return `etpl config - 管理全局便携配置与安全上限
 
-示例:
-  etpl config show
-  etpl config set --max-files 10000 --expected-version 0
-  etpl config reset --dry-run
-`
-}
-
-func guideHelp() string {
-	return `etpl guide - 阅读内嵌多主题体系指南
+用法:
+  etpl config [show] [--json]
+  etpl config set [--max-files N] [--max-total-bytes N] [--max-download-bytes N]
+                  [--github-api-base URL] [--github-timeout-ms N]
+                  [--add-exclude PAT] [--remove-exclude PAT] [--dry-run] [--json]
+  etpl config reset [--dry-run] [--json]
+`, true
+	case "guide":
+		return `etpl guide - 阅读内嵌多主题体系指南
 
 用法:
   etpl guide [list | <主题名> | all] [--json]
 
 可用主题:
-  overview   体系概览与指针事实源心智
-  presets    预设编排与排除规则
-  safety     两阶段安全预检与零覆盖契约
-  usage      日常使用与语义退出码
+  overview   体系概览（平级独立预设与指针事实源心智）
+  presets    本地路径与 GitHub 源预设编排与安全写入
+  github     GitHub 免克隆纯净下载与自动凭据探测机制
+  safety     两阶段安全预检与默认零覆盖落盘契约
+  usage      顶层导读、检索、索引维护与语义退出码
   all        一次输出全部主题全文
-`
-}
-
-func versionHelp() string {
-	return `etpl version - 输出版本号
-
-用法:
-  etpl version [--json]
-  etpl --version
-`
+`, true
+	default:
+		return "", false
+	}
 }

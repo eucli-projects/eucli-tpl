@@ -8,7 +8,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	euclitpl "eucli-tpl"
 	"eucli-tpl/internal/datadir"
@@ -16,344 +15,228 @@ import (
 	"eucli-tpl/internal/store"
 )
 
-type globalFlags struct {
-	dataDirProvided bool
-	dataDir         string
-	jsonOutput      bool
-	showHelp        bool
-	showVersion     bool
+type appContext struct {
+	stdin        io.Reader
+	stdout       io.Writer
+	stderr       io.Writer
+	jsonMode     bool
+	dataDirSet   bool
+	dataDirValue string
+	stdinUsed    bool
 }
 
-type runtimeEnv struct {
-	globals globalFlags
-	stdin   io.Reader
-	stdout  io.Writer
-	stderr  io.Writer
-	dataDir *datadir.Resolved
-}
-
-type jsonMeta struct {
-	Version       string `json:"version"`
-	DataDir       string `json:"dataDir,omitempty"`
-	DataDirSource string `json:"dataDirSource,omitempty"`
-	IsOverride    bool   `json:"isOverride,omitempty"`
-}
-
-type jsonSuccess struct {
-	OK      bool     `json:"ok"`
-	Command string   `json:"command"`
-	Data    any      `json:"data"`
-	Meta    jsonMeta `json:"meta"`
-}
-
-type jsonFailure struct {
+type jsonEnvelope struct {
 	OK    bool               `json:"ok"`
-	Error *exitcode.AppError `json:"error"`
-	Meta  jsonMeta           `json:"meta"`
+	Data  any                `json:"data,omitempty"`
+	Error *exitcode.AppError `json:"error,omitempty"`
 }
 
-// Run executes the etpl CLI and returns the semantic exit code.
-func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	globals, rest, err := extractGlobalFlags(args)
-	env := &runtimeEnv{
-		globals: globals,
-		stdin:   stdin,
-		stdout:  stdout,
-		stderr:  stderr,
-	}
-	if err != nil {
-		return env.fail(err)
+// Run is the main CLI entry point returning a semantic exit code.
+func Run(rawArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	app := &appContext{
+		stdin:  stdin,
+		stdout: stdout,
+		stderr: stderr,
 	}
 
-	if globals.showVersion && len(rest) == 0 {
-		return env.runVersion()
+	args, showHelp, showVersion, err := app.extractGlobalFlags(rawArgs)
+	if err != nil {
+		return app.writeError(err)
 	}
-	if len(rest) == 0 {
-		env.out(rootHelp())
+	if showVersion {
+		return app.cmdVersion()
+	}
+	if len(args) == 0 {
+		_, _ = fmt.Fprint(app.stdout, mainHelpText())
 		return exitcode.OK
 	}
 
-	cmd := rest[0]
-	subArgs := rest[1:]
-
-	if cmd == "help" {
-		return env.runHelp(subArgs)
-	}
-	if cmd == "version" {
-		if globals.showHelp {
-			env.out(versionHelp())
-			return exitcode.OK
-		}
-		if len(subArgs) > 0 {
-			return env.fail(exitcode.InvalidArg(fmt.Sprintf("version 命令不接受多余参数：%s", strings.Join(subArgs, " "))))
-		}
-		return env.runVersion()
-	}
-	if cmd == "guide" {
-		if globals.showHelp {
-			env.out(guideHelp())
-			return exitcode.OK
-		}
-		return env.runGuide(subArgs)
-	}
-
-	if globals.showHelp {
-		return env.showCommandHelp(cmd, subArgs)
+	cmd := strings.ToLower(args[0])
+	rest := args[1:]
+	if showHelp {
+		return app.cmdHelp([]string{cmd})
 	}
 
 	var runErr error
 	switch cmd {
-	case "config":
-		runErr = env.runConfig(subArgs)
-	case "preset":
-		runErr = env.runPreset(subArgs)
 	case "apply":
-		runErr = env.runApply(subArgs)
+		runErr = app.cmdApply(rest)
+	case "portal":
+		runErr = app.cmdPortal(rest)
+	case "preset":
+		runErr = app.cmdPreset(rest)
+	case "search":
+		runErr = app.cmdSearch(rest)
+	case "index":
+		runErr = app.cmdIndex(rest)
+	case "config":
+		runErr = app.cmdConfig(rest)
+	case "guide":
+		runErr = app.cmdGuide(rest)
+	case "version":
+		return app.cmdVersion()
+	case "help":
+		return app.cmdHelp(rest)
 	default:
-		runErr = exitcode.InvalidArg(fmt.Sprintf("未知命令 %q（运行 `etpl --help` 查看可用命令）", cmd))
+		runErr = exitcode.InvalidArg(fmt.Sprintf("未知命令 %q；运行 etpl --help 查看可用命令", args[0]))
 	}
-
 	if runErr != nil {
-		return env.fail(runErr)
+		return app.writeError(runErr)
 	}
 	return exitcode.OK
 }
 
-func extractGlobalFlags(args []string) (globalFlags, []string, error) {
-	var g globalFlags
-	rest := make([]string, 0, len(args))
-	stopParsing := false
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if stopParsing {
-			rest = append(rest, arg)
-			continue
-		}
+func (a *appContext) extractGlobalFlags(raw []string) ([]string, bool, bool, error) {
+	var (
+		rest        []string
+		showHelp    bool
+		showVersion bool
+	)
+	for i := 0; i < len(raw); i++ {
+		arg := raw[i]
 		if arg == "--" {
-			stopParsing = true
-			rest = append(rest, arg)
-			continue
+			rest = append(rest, raw[i:]...)
+			break
 		}
-		switch {
-		case arg == "--json":
-			g.jsonOutput = true
-		case arg == "-h" || arg == "--help":
-			g.showHelp = true
-		case arg == "-v" || arg == "--version":
-			g.showVersion = true
-		case arg == "--data-dir":
-			if i+1 >= len(args) {
-				return g, nil, exitcode.InvalidArg("选项 --data-dir 缺少目录路径参数")
+		name, inline, hasInline := splitFlag(arg)
+		switch name {
+		case "--json":
+			a.jsonMode = true
+		case "--data-dir":
+			val, err := consumeFlagValue(raw, &i, name, inline, hasInline)
+			if err != nil {
+				return nil, false, false, err
 			}
-			i++
-			g.dataDirProvided = true
-			g.dataDir = args[i]
-		case strings.HasPrefix(arg, "--data-dir="):
-			g.dataDirProvided = true
-			g.dataDir = strings.TrimPrefix(arg, "--data-dir=")
+			a.dataDirSet = true
+			a.dataDirValue = val
+		case "-v", "--version":
+			if len(rest) == 0 {
+				showVersion = true
+			} else {
+				rest = append(rest, arg)
+			}
+		case "-h", "--help":
+			showHelp = true
 		default:
 			rest = append(rest, arg)
 		}
 	}
-	return g, rest, nil
+	return rest, showHelp, showVersion, nil
 }
 
-type parsedFlag struct {
-	Name  string
-	Value string
-}
-
-func parseCommandArgs(args []string, valueFlags, boolFlags map[string]bool) ([]string, []parsedFlag, error) {
-	var positionals []string
-	var flags []parsedFlag
-	stopFlags := false
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if stopFlags {
-			positionals = append(positionals, arg)
-			continue
-		}
-		if arg == "--" {
-			stopFlags = true
-			continue
-		}
-		if !strings.HasPrefix(arg, "-") || arg == "-" {
-			positionals = append(positionals, arg)
-			continue
-		}
-		name, inline, hasInline := splitFlagToken(arg)
-		if boolFlags[name] {
-			if hasInline {
-				return nil, nil, exitcode.InvalidArg(fmt.Sprintf("布尔选项 %s 不接受赋值参数", name))
-			}
-			flags = append(flags, parsedFlag{Name: name})
-			continue
-		}
-		if valueFlags[name] {
-			val := inline
-			if !hasInline {
-				if i+1 >= len(args) {
-					return nil, nil, exitcode.InvalidArg(fmt.Sprintf("选项 %s 缺少参数值", name))
-				}
-				i++
-				val = args[i]
-			}
-			flags = append(flags, parsedFlag{Name: name, Value: val})
-			continue
-		}
-		return nil, nil, exitcode.InvalidArg(fmt.Sprintf("未知选项：%s", arg))
-	}
-	return positionals, flags, nil
-}
-
-func (e *runtimeEnv) openStore() (*store.Store, error) {
-	resolved, err := datadir.Resolve(e.globals.dataDirProvided, e.globals.dataDir)
+func (a *appContext) openStore() (*store.Store, datadir.Resolved, error) {
+	res, err := datadir.Resolve(a.dataDirSet, a.dataDirValue)
 	if err != nil {
-		return nil, err
+		return nil, datadir.Resolved{}, err
 	}
-	e.dataDir = &resolved
-	return store.New(resolved), nil
+	return store.New(res), res, nil
 }
 
-func (e *runtimeEnv) meta() jsonMeta {
-	m := jsonMeta{Version: euclitpl.Version()}
-	if e.dataDir != nil {
-		m.DataDir = e.dataDir.Path
-		m.DataDirSource = e.dataDir.Source
-		m.IsOverride = e.dataDir.IsOverride
+func (a *appContext) writeJSON(data any) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(jsonEnvelope{OK: true, Data: data}); err != nil {
+		return exitcode.InternalErr("输出 JSON 失败", err)
 	}
-	return m
+	_, err := a.stdout.Write(buf.Bytes())
+	return err
 }
 
-func (e *runtimeEnv) emitJSON(command string, data any) error {
-	payload := jsonSuccess{
-		OK:      true,
-		Command: command,
-		Data:    data,
-		Meta:    e.meta(),
-	}
-	return writeJSON(e.stdout, payload)
-}
-
-func (e *runtimeEnv) fail(err error) int {
+func (a *appContext) writeError(err error) int {
 	appErr := exitcode.FromError(err)
-	if e.globals.jsonOutput {
-		payload := jsonFailure{
-			OK:    false,
-			Error: appErr,
-			Meta:  e.meta(),
-		}
-		_ = writeJSON(e.stdout, payload)
+	if a.jsonMode {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(jsonEnvelope{OK: false, Error: appErr})
+		_, _ = a.stdout.Write(buf.Bytes())
 	} else {
-		e.errf("错误 [%s]：%s\n", appErr.Code, appErr.Message)
+		_, _ = fmt.Fprintf(a.stderr, "错误 [%s]：%s\n", appErr.Code, appErr.Message)
 	}
 	return appErr.ExitCode
 }
 
-func (e *runtimeEnv) out(s string) {
-	_, _ = io.WriteString(e.stdout, s)
-}
-
-func (e *runtimeEnv) outln(args ...any) {
-	_, _ = fmt.Fprintln(e.stdout, args...)
-}
-
-func (e *runtimeEnv) outf(format string, args ...any) {
-	_, _ = fmt.Fprintf(e.stdout, format, args...)
-}
-
-func (e *runtimeEnv) errf(format string, args ...any) {
-	_, _ = fmt.Fprintf(e.stderr, format, args...)
-}
-
-func writeJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(v); err != nil {
-		return exitcode.InternalErr(fmt.Sprintf("输出 JSON 失败：%v", err), err)
-	}
-	return nil
-}
-
-func (e *runtimeEnv) runVersion() int {
-	v := euclitpl.Version()
-	if e.globals.jsonOutput {
-		_ = e.emitJSON("version", map[string]string{
-			"name":    "etpl",
-			"version": v,
-		})
+func (a *appContext) cmdVersion() int {
+	ver := euclitpl.Version()
+	if a.jsonMode {
+		_ = a.writeJSON(map[string]any{"name": "etpl", "version": ver})
 		return exitcode.OK
 	}
-	e.outf("etpl %s\n", v)
+	_, _ = fmt.Fprintf(a.stdout, "etpl %s\n", ver)
 	return exitcode.OK
 }
 
-func (e *runtimeEnv) readInputSource(pathOrDash string) ([]byte, error) {
-	if strings.TrimSpace(pathOrDash) == "" {
-		return nil, exitcode.InvalidArg("输入文件路径不能为空")
+func (a *appContext) cmdHelp(args []string) int {
+	topic := ""
+	if len(args) > 0 {
+		topic = strings.ToLower(strings.TrimSpace(args[0]))
 	}
-	var raw []byte
-	var err error
-	if pathOrDash == "-" {
-		raw, err = io.ReadAll(e.stdin)
-		if err != nil {
-			return nil, exitcode.InvalidArg(fmt.Sprintf("读取 stdin 失败：%v", err))
+	text, ok := helpFor(topic)
+	if !ok {
+		return a.writeError(exitcode.InvalidArg(fmt.Sprintf("未知帮助主题 %q；运行 etpl --help 查看总览", topic)))
+	}
+	_, _ = fmt.Fprint(a.stdout, text)
+	return exitcode.OK
+}
+
+func (a *appContext) readFileOrStdin(path string) ([]byte, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil, exitcode.InvalidArg("文件路径不能为空")
+	}
+	if trimmed == "-" {
+		if a.stdinUsed {
+			return nil, exitcode.InvalidArg("同一条命令只能从标准输入 '-' 读取一次")
 		}
-	} else {
-		raw, err = os.ReadFile(pathOrDash)
+		a.stdinUsed = true
+		data, err := io.ReadAll(a.stdin)
 		if err != nil {
-			return nil, exitcode.InvalidArg(fmt.Sprintf("读取文件 %q 失败：%v", pathOrDash, err))
+			return nil, exitcode.InternalErr(fmt.Sprintf("读取标准输入失败：%v", err), err)
 		}
+		return data, nil
 	}
-	if !utf8.Valid(raw) {
-		return nil, exitcode.InvalidArg("输入内容包含非法 UTF-8 字节序列")
-	}
-	return bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}), nil
-}
-
-func parseIntFlag(name, raw string) (int, error) {
-	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	data, err := os.ReadFile(trimmed)
 	if err != nil {
-		return 0, exitcode.InvalidArg(fmt.Sprintf("选项 %s 需要整数值，收到 %q", name, raw))
+		return nil, exitcode.InvalidArg(fmt.Sprintf("无法读取文件 %q：%v", trimmed, err))
 	}
-	return v, nil
+	return data, nil
 }
 
-func parseInt64Flag(name, raw string) (int64, error) {
-	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if err != nil {
-		return 0, exitcode.InvalidArg(fmt.Sprintf("选项 %s 需要整数值，收到 %q", name, raw))
-	}
-	return v, nil
-}
-
-func parseExpectedVersion(raw string) (*int64, error) {
-	v, err := parseInt64Flag("--expected-version", raw)
-	if err != nil {
-		return nil, err
-	}
-	if v < 0 {
-		return nil, exitcode.InvalidArg("--expected-version 不能为负数")
-	}
-	return &v, nil
-}
-
-func splitFlagToken(arg string) (string, string, bool) {
-	if !strings.HasPrefix(arg, "--") {
-		return arg, "", false
-	}
-	if idx := strings.IndexByte(arg, '='); idx > 0 {
-		return arg[:idx], arg[idx+1:], true
+func splitFlag(arg string) (string, string, bool) {
+	if strings.HasPrefix(arg, "--") {
+		if eq := strings.IndexByte(arg, '='); eq > 2 {
+			return arg[:eq], arg[eq+1:], true
+		}
 	}
 	return arg, "", false
 }
 
-func requireNonEmptyFlagVal(name, val string) (string, error) {
-	if strings.TrimSpace(val) == "" {
-		return "", exitcode.InvalidArg(fmt.Sprintf("选项 %s 的参数值不能为空", name))
+func consumeFlagValue(args []string, idx *int, name, inlineVal string, hasInline bool) (string, error) {
+	if hasInline {
+		return inlineVal, nil
 	}
-	return val, nil
+	if *idx+1 >= len(args) {
+		return "", exitcode.InvalidArg(fmt.Sprintf("%s 缺少参数值", name))
+	}
+	*idx++
+	return args[*idx], nil
+}
+
+func parseInt64Flag(raw, name string) (int64, error) {
+	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		return 0, exitcode.InvalidArg(fmt.Sprintf("参数 %s 需要整数（收到 %q）", name, raw))
+	}
+	return v, nil
+}
+
+func parseIntFlag(raw, name string) (int, error) {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, exitcode.InvalidArg(fmt.Sprintf("参数 %s 需要整数（收到 %q）", name, raw))
+	}
+	return v, nil
 }

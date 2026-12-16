@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"io/fs"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"eucli-tpl/internal/exitcode"
+	"eucli-tpl/internal/github"
 	"eucli-tpl/internal/model"
 )
 
@@ -89,8 +91,121 @@ type planBuilder struct {
 	totalFiles      int
 }
 
+// PrepareAndPlan stages any GitHub entries into an isolated temporary directory, then runs
+// the full Phase 1 pre-flight plan over both local and staged GitHub entries.
+// Callers MUST invoke the returned cleanup function once Apply (or dry-run) finishes.
+func PrepareAndPlan(
+	ctx context.Context,
+	preset model.Preset,
+	cfg model.Config,
+	targetDir string,
+	conflictPolicy string,
+	fetcher github.Fetcher,
+) (*MaterializePlan, func(), error) {
+	noop := func() {}
+	policy, err := model.ValidateConflictPolicy(conflictPolicy)
+	if err != nil {
+		return nil, noop, err
+	}
+	if err := preset.ValidateAndNormalize(); err != nil {
+		return nil, noop, err
+	}
+
+	absTarget, canonicalTarget, err := prepareTargetPaths(targetDir)
+	if err != nil {
+		return nil, noop, err
+	}
+
+	stageRoot, stagedEntries, err := stageEntries(ctx, preset, cfg, fetcher)
+	cleanup := func() {
+		if stageRoot != "" {
+			_ = os.RemoveAll(stageRoot)
+		}
+	}
+	if err != nil {
+		cleanup()
+		return nil, noop, err
+	}
+
+	b := &planBuilder{
+		cfg:             cfg,
+		absTarget:       absTarget,
+		canonicalTarget: canonicalTarget,
+		filesByKey:      make(map[string]PlannedFile),
+		dirsByKey:       make(map[string]PlannedDir),
+	}
+	for idx, ent := range stagedEntries {
+		if err := b.collectEntry(preset.Name, idx, ent); err != nil {
+			cleanup()
+			return nil, noop, err
+		}
+	}
+	if len(b.filesByKey) == 0 && len(b.dirsByKey) == 0 {
+		cleanup()
+		return nil, noop, exitcode.Validation(fmt.Sprintf("预设 %q 展开后没有任何待生成的目录或文件", preset.Name))
+	}
+
+	plan := b.finalizePlan(preset, []string{preset.Name}, policy)
+	if absTarget != "" {
+		if err := inspectTargetConflicts(plan); err != nil {
+			cleanup()
+			return nil, noop, err
+		}
+	} else {
+		plan.CreateCount = len(plan.Files)
+		plan.WriteBytes = b.totalBytes
+	}
+	return plan, cleanup, nil
+}
+
+func stageEntries(
+	ctx context.Context,
+	preset model.Preset,
+	cfg model.Config,
+	fetcher github.Fetcher,
+) (string, []model.SourceEntry, error) {
+	needsStage := false
+	for _, ent := range preset.Entries {
+		if ent.SourceType == model.SourceTypeGitHub {
+			needsStage = true
+			break
+		}
+	}
+	if !needsStage {
+		return "", preset.Entries, nil
+	}
+	if fetcher == nil {
+		fetcher = github.NewHTTPFetcher(github.NewAutoTokenResolver())
+	}
+	stageRoot, err := os.MkdirTemp("", "etpl-stage-*")
+	if err != nil {
+		return "", nil, exitcode.InternalErr("创建临时暂存根目录失败", err)
+	}
+
+	out := make([]model.SourceEntry, len(preset.Entries))
+	for i, ent := range preset.Entries {
+		if ent.SourceType != model.SourceTypeGitHub {
+			out[i] = ent
+			continue
+		}
+		entryDir := filepath.Join(stageRoot, fmt.Sprintf("entry-%02d", i+1))
+		if err := os.MkdirAll(entryDir, 0o755); err != nil {
+			return stageRoot, nil, exitcode.InternalErr("创建条目暂存目录失败", err)
+		}
+		staged, err := fetcher.StageEntry(ctx, ent, cfg, entryDir)
+		if err != nil {
+			return stageRoot, nil, err
+		}
+		resolved := ent
+		resolved.SourceType = model.SourceTypeLocal
+		resolved.Source = staged.LocalPath
+		resolved.Kind = staged.Kind
+		out[i] = resolved
+	}
+	return stageRoot, out, nil
+}
+
 // Plan runs strict Phase 1 pre-flight verification without mutating the target filesystem.
-// When targetDir is empty, target-disk checks are omitted (used by `preset show --resolved` and `preset validate`).
 func Plan(
 	presets map[string]model.Preset,
 	cfg model.Config,
@@ -111,10 +226,6 @@ func Plan(
 	if err != nil {
 		return nil, err
 	}
-	ordered, err := expandPresetsDFS(presets, rootName)
-	if err != nil {
-		return nil, err
-	}
 
 	b := &planBuilder{
 		cfg:             cfg,
@@ -123,13 +234,12 @@ func Plan(
 		filesByKey:      make(map[string]PlannedFile),
 		dirsByKey:       make(map[string]PlannedDir),
 	}
-	resolvedNames := make([]string, 0, len(ordered))
-	for _, p := range ordered {
-		resolvedNames = append(resolvedNames, p.Name)
-		for idx, ent := range p.Entries {
-			if err := b.collectEntry(p.Name, idx, ent); err != nil {
-				return nil, err
-			}
+	for idx, ent := range root.Entries {
+		if ent.SourceType == model.SourceTypeGitHub {
+			return nil, exitcode.InternalErr("engine.Plan requires PrepareAndPlan for GitHub entries", nil)
+		}
+		if err := b.collectEntry(root.Name, idx, ent); err != nil {
+			return nil, err
 		}
 	}
 
@@ -137,7 +247,7 @@ func Plan(
 		return nil, exitcode.Validation(fmt.Sprintf("预设 %q 展开后没有任何待生成的目录或文件", rootName))
 	}
 
-	plan := b.finalizePlan(root, resolvedNames, policy)
+	plan := b.finalizePlan(root, []string{root.Name}, policy)
 	if absTarget != "" {
 		if err := inspectTargetConflicts(plan); err != nil {
 			return nil, err
@@ -680,8 +790,11 @@ func ValidatePresets(presets map[string]model.Preset, cfg model.Config, names []
 }
 
 func validateSinglePresetAll(presets map[string]model.Preset, cfg model.Config, rootName string) []ValidationIssue {
-	ordered, err := expandPresetsDFS(presets, rootName)
-	if err != nil {
+	p, ok := presets[rootName]
+	if !ok {
+		return []ValidationIssue{{Preset: rootName, Code: "PRESET_NOT_FOUND", Message: fmt.Sprintf("预设 %q 不存在", rootName)}}
+	}
+	if err := p.ValidateAndNormalize(); err != nil {
 		appErr := exitcode.FromError(err)
 		return []ValidationIssue{{Preset: rootName, Code: appErr.Code, Message: appErr.Message}}
 	}
@@ -692,21 +805,22 @@ func validateSinglePresetAll(presets map[string]model.Preset, cfg model.Config, 
 		dirsByKey:  make(map[string]PlannedDir),
 	}
 	var issues []ValidationIssue
-	totalEntries := 0
-	for _, p := range ordered {
-		for idx, ent := range p.Entries {
-			totalEntries++
-			if entErr := b.collectEntry(p.Name, idx, ent); entErr != nil {
-				appErr := exitcode.FromError(entErr)
-				issues = append(issues, ValidationIssue{
-					Preset:  rootName,
-					Code:    appErr.Code,
-					Message: appErr.Message,
-				})
-			}
+	hasGitHub := false
+	for idx, ent := range p.Entries {
+		if ent.SourceType == model.SourceTypeGitHub {
+			hasGitHub = true
+			continue
+		}
+		if entErr := b.collectEntry(p.Name, idx, ent); entErr != nil {
+			appErr := exitcode.FromError(entErr)
+			issues = append(issues, ValidationIssue{
+				Preset:  rootName,
+				Code:    appErr.Code,
+				Message: appErr.Message,
+			})
 		}
 	}
-	if totalEntries == 0 || (len(issues) == 0 && len(b.filesByKey) == 0 && len(b.dirsByKey) == 0) {
+	if !hasGitHub && len(issues) == 0 && len(b.filesByKey) == 0 && len(b.dirsByKey) == 0 {
 		issues = append(issues, ValidationIssue{
 			Preset:  rootName,
 			Code:    "VALIDATION_FAILED",
@@ -714,47 +828,6 @@ func validateSinglePresetAll(presets map[string]model.Preset, cfg model.Config, 
 		})
 	}
 	return issues
-}
-
-func expandPresetsDFS(presets map[string]model.Preset, rootName string) ([]model.Preset, error) {
-	var ordered []model.Preset
-	visited := make(map[string]bool)
-	inStack := make(map[string]bool)
-	var stack []string
-
-	var walk func(name string) error
-	walk = func(name string) error {
-		if inStack[name] {
-			cycle := append(append([]string(nil), stack...), name)
-			return exitcode.Validation(fmt.Sprintf("检测到预设循环引用：%s", strings.Join(cycle, " -> "))).
-				WithDetail("cycle", cycle)
-		}
-		if visited[name] {
-			return nil
-		}
-		p, exists := presets[name]
-		if !exists {
-			return exitcode.Validation(fmt.Sprintf("被引用的子预设 %q 不存在", name)).
-				WithDetail("missingPreset", name)
-		}
-		inStack[name] = true
-		stack = append(stack, name)
-		for _, inc := range p.Includes {
-			if err := walk(inc); err != nil {
-				return err
-			}
-		}
-		stack = stack[:len(stack)-1]
-		delete(inStack, name)
-		visited[name] = true
-		ordered = append(ordered, p)
-		return nil
-	}
-
-	if err := walk(rootName); err != nil {
-		return nil, err
-	}
-	return ordered, nil
 }
 
 func validateTargetRoot(absTarget string) error {
