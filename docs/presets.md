@@ -1,63 +1,35 @@
 > 归属：[文档总索引](./README.md)
 
-# 预设编排与排除规则（`presets`）
+# 双源预设编排与安全写入（`presets`）
 
-预设是 `etpl` 的核心清单条目，描述“从哪些真实源文件/目录读取内容，映射到目标目录的哪些相对位置”。
-
----
-
-## 一、预设数据结构
-
-单条预设定义（通过 `etpl preset set <名称> --file <路径|->` 写入）：
-
-```json
-{
-  "description": "标准仓库文档与基础配置骨架",
-  "tags": ["repo", "bootstrap"],
-  "includes": ["git-baseline"],
-  "entries": [
-    {
-      "id": "readme-template",
-      "kind": "file",
-      "source": "E:/templates/standard-repo/README.md",
-      "dest": "README.md"
-    },
-    {
-      "id": "docs-tree",
-      "kind": "dir",
-      "source": "E:/templates/standard-repo/docs",
-      "dest": "docs",
-      "exclude": ["*.tmp", "drafts"],
-      "useDefaultExcludes": true
-    }
-  ]
-}
-```
+`etpl` 中所有预设完全平级（名称规则：`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`），不支持预设嵌套预设；每个预设直接包含一条或多条源条目（`entries`）。
 
 ---
 
-## 二、路径指针与 `dest` 映射规则
+## 一、条目结构
 
-1. **源指针 `source`**：保存为规范化的绝对路径；JSON 文件（`--file`）中 `entries[].kind` 为必填字段（`file` 或 `dir`）。登记时默认立即检查路径是否存在及类型是否匹配（`--allow-missing-source` 同时适用 `--file` 与快捷模式）。
-2. **文件条目（`kind: "file"`）**：
-   - 省略 `dest` 时，默认落到 `<target-dir>/<源文件名>`。
-   - 显式指定 `dest`（如 `docs/usage.md`）时，落到 `<target-dir>/docs/usage.md` 并自动补齐所需父目录（禁止以 `/` 或 `\` 结尾）。
-3. **目录条目（`kind: "dir"`）**：
-   - 省略 `dest` 或设为 `.` 时，把源目录内部所有子目录与文件直接铺入 `<target-dir>`。
-   - 显式指定 `dest`（如 `docs`）时，铺入 `<target-dir>/docs/` 下，完整保留源目录内部层级（含空子目录）。
-4. **相对路径与 Windows 安全规范**：`dest` 必须是相对路径，严禁绝对路径、驱动器盘符、`..` 越界穿越、控制字符、纯点段、尾随点或空格以及 Windows 保留设备名。
+### 1. 本地路径条目（`sourceType: "local"`）
+
+- `source`：本地文件或目录路径（保存时自动规范化为绝对路径）。
+- `kind`：`file` 或 `dir`（命令行快捷登记时如源已存在会自动探测）。
+- `dest`：落盘到目标目录内的相对路径（文件默认取源文件名，目录默认 `.`）。
+- `exclude` / `useDefaultExcludes`：目录扫描排除模式（默认启用 `.git`、`.hg`、`.svn`、`.DS_Store`、`Thumbs.db`）。
+
+### 2. GitHub 纯净源码条目（`sourceType: "github"`）
+
+- `repo`：严格 `owner/repo` 格式（不带协议头与 `.git` 后缀）。
+- `ref`：可选分支名、标签名或提交 SHA（留空则取仓库默认分支）。
+- `subPath`：仓库内正斜杠相对路径（`kind: file` 必填；`kind: dir` 留空表示下载整仓）。
+- `kind`：`file` 或 `dir`（命令行省略时默认 `dir`）。
+- `dest`：目标相对路径（文件默认取 `subPath` 末段文件名，目录默认 `.`）。
 
 ---
 
-## 三、组合复用与排除规则
+## 二、标准命令行写入与多形态输入
 
-- **组合复用（`includes`）**：按深度优先展开子预设，自动去重菱形引用，检测到循环引用立即报错（退出码 `2`）。
-- **默认安全排除**：扫描目录树时默认启用全局 `defaultExcludes`（内置 `.git`、`.hg`、`.svn`、`.DS_Store`、`Thumbs.db`），避免误将版本库元数据或系统垃圾文件写入新仓库。单条目可通过 `useDefaultExcludes: false` 关闭，也可叠加条目专属 `exclude` 匹配规则（支持按段名或相对路径 glob 匹配；Windows 下默认大小写不敏感）。
+统一通过命令行写入，由程序校验后原子落盘并自动同步派生索引 `index.json`：
 
----
-
-## 四、安全写入与引用保护
-
-- **乐观锁**：每次变更预设递增版本号，传入 `--expected-version <N>` 防并发覆盖（冲突返回退出码 `6`）。
-- **预演与校验**：`etpl preset set/remove --dry-run` 零落盘预演；`etpl preset validate --all` 实时核验所有源指针存活、类型一致、无环路且无计划内路径撞车。
-- **引用保护**：删除仍被其他预设 `includes` 引用的子预设时默认拦截（退出码 `6`），需显式 `--force` 方可强制删除。
+- **新建或覆写单条目预设**：`etpl preset set <名称> --source <PATH>` 或 `--github <owner/repo> [--ref ...] [--subpath ...] [--kind file|dir]`
+- **追加混编条目**：`etpl preset add-entry <名称> (--source ... | --github ...)`，轻松把多个本地模板与多个 GitHub 模板收进同一预设
+- **结构化 JSON 导入**：`etpl preset set <名称> --spec-file preset.json`（路径传 `-` 走标准输入，严禁未知字段）
+- **安全写入选项**：支持 `--expected-version N` 乐观锁防并发覆盖、`--dry-run` 预演校验与 `--allow-missing-source` 预登记暂未就绪的本地路径

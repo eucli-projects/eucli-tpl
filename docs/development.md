@@ -14,8 +14,8 @@
 | 层次 | 动作名 | 覆盖内容 |
 | --- | --- | --- |
 | 静态门禁 | `verify-static` | 版本与发布清单一致、`gofmt`、`go vet`、`golangci-lint`（根仓与 `.dev-tools`）、`edm` 文档体检及 `gitleaks` 全模式密钥扫描 |
-| 单元与属性 | `verify-unit` | 核心包单元测试、固定种子属性/模糊不变量测试与 `.dev-tools` 工具自测（含密钥扫描隔离临时目录负向反证） |
-| 端到端与沙箱 | `verify-e2e` | 黑盒 CLI 测试、测试数据生成器确定性与沙箱消费验证（零覆盖/实时同步/断链/坏状态）、双次构建 SHA-256 可复现性验证 |
+| 单元与属性 | `verify-unit` | 核心包单元测试（含模拟 GitHub 服务器单文件/归档/鉴权/安全解包）、属性/模糊测试与 `.dev-tools` 自测 |
+| 端到端与沙箱 | `verify-e2e` | 黑盒 CLI 端到端测试、测试数据生成器确定性与沙箱消费验证、双次构建 SHA-256 可复现性验证 |
 | 快速闭环 | `verify-fast` | `verify-static` + `verify-unit` |
 | 全量交付验收 | `verify-all` | `verify-static` + `verify-unit` + `verify-e2e` |
 

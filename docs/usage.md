@@ -1,50 +1,47 @@
 > 归属：[文档总索引](./README.md)
 
-# 日常使用与退出码（`usage`）
-
-完整命令清单与参数选项请以 `etpl --help` 及各子命令 `--help` 为准；本篇说明日常运行约定。
+# 顶层导读、检索、索引与语义退出码（`usage`）
 
 ---
 
-## 一、便携数据目录与零污染约束
+## 一、自定义顶层导读（`portal`）
 
-`etpl` 绝不向当前工作目录（CWD）写入配置或预设数据。数据目录解析优先级：
+平级预设增多后，可用 `portal` 维护一份精简的手动总目录，作为人与 AI 的第一入口：
 
-1. 全局参数 `--data-dir <目录>`
-2. 环境变量 `ETPL_DATA_DIR`
-3. 默认便携位置：`<etpl 可执行文件所在目录>/etpl-data/`
-
-若显式指定的 `--data-dir` 或 `ETPL_DATA_DIR` 指向普通文件、为空、不可写或内部 JSON 损坏，程序直接以退出码 `3` 报错中止，**绝不静默回退默认目录**。可通过 `etpl config show` 查看当前生效目录及来源。
+- `etpl portal`（或 `etpl portal show [--raw] [--json]`）：查看顶层导读。
+- `etpl portal set (--content <TEXT> | --content-file <PATH|-> | --spec-file <PATH|->)`：更新导读（支持 `--expected-version` 与 `--dry-run`）。
+- `etpl portal clear`：清空导读正文并推进版本号。
 
 ---
 
-## 二、复杂入参的文件与 `stdin` 通道
+## 二、跨源检索（`search`）
 
-涉及多条目预设、中文简介或复杂排除规则时，推荐通过文件或标准输入（`-`）传入 JSON，避免 Shell 引号转义问题：
+`etpl search <关键词>` 同时检索预设名、简介、标签、本地源路径、目标路径与 GitHub 仓库/分支/子路径：
 
-- `etpl preset set <名称> --file preset.json`
-- `Get-Content preset.json -Raw | etpl preset set <名称> --file -`
-
-单文件或单目录快捷登记同样支持直接用命令行参数完成（如 `etpl preset set repo-git --source E:\tpl\.gitattributes`）。
+- 过滤选项：`--source-type local|github`、`--tag <TAG>`、`--case-sensitive`、`--limit N`、`--json`。
 
 ---
 
-## 三、人机双模输出与安全习惯
+## 三、派生 JSON 索引维护
 
-- **默认人类文本**：清晰汇报计划与回执（涉及预设、目标目录、创建/跳过/覆写数量、总字节数及完整冲突或跳过清单）。
-- **`--json` 机器输出**：结构稳定，含 `ok`、`command`、`data`、`error` 与 `meta`（含 `version`、`dataDir`、`dataDirSource`），方便 AI 代理与外层脚本精准判定。
-- **推荐工作流**：给已有仓库补模板前，先跑一次 `etpl apply <预设> --to <目录> --dry-run` 确认落盘计划，再正式执行。
+`index.json` 在每次命令行写入时自动同步，记录每个预设的本地与 GitHub 条目数及仓库摘要（不上 SQLite）：
+
+- `etpl index show`：查看当前索引概览。
+- `etpl index verify`：核对 `index.json` 是否与事实源完全一致，漂移时返回退出码 `3`。
+- `etpl index rebuild`：从 `presets/*.json` 无损重建索引。
 
 ---
 
-## 四、语义化退出码
+## 四、便携数据目录与语义退出码
 
-| 退出码 | 语义 | 典型场景 |
+数据目录优先级：`--data-dir <DIR>` > `ETPL_DATA_DIR` > `<可执行文件同目录>/etpl-data`（绝不依赖 CWD，显式覆盖非法时拒绝回退）。
+
+| 退出码 | 语义 | 典型机器错误码 |
 | --- | --- | --- |
-| `0` | 成功 | 正常完成查询、校验、预演或安全写入 |
-| `1` | 通用/内部 I/O 错误 | 意外磁盘写入或内部异常 |
-| `2` | 参数或合法性错误 | 未知选项、非法 JSON、路径逃逸、源目标重叠、预设环路 |
-| `3` | 配置或数据目录错误 | `--data-dir` 非法、状态文件损坏 |
-| `4` | 源模板异常或超限 | 源类型与登记不符、断链软链、源不可读、超出文件数/总字节上限 |
-| `5` | 目标资源或源路径不存在 | 预设不存在、源模板路径已移动或删除、指南主题不存在 |
-| `6` | 冲突拦截 | 目标同名冲突、类型相撞、计划内重名撞车、乐观锁版本冲突、删除受引用预设 |
+| `0` | 成功 | — |
+| `1` | 内部 I/O 错误 | `INTERNAL_ERROR` |
+| `2` | 参数、路径或源目标重叠非法 | `INVALID_ARGUMENT`、`VALIDATION_FAILED`、`TARGET_INVALID`、`SOURCE_TARGET_OVERLAP` |
+| `3` | 配置、数据目录或索引错误 | `DATA_DIR_INVALID`、`CONFIG_INVALID`、`INDEX_OUT_OF_SYNC` |
+| `4` | 源异常、GitHub 下载/鉴权失败或超限 | `SOURCE_INVALID`、`GITHUB_AUTH_FAILED`、`GITHUB_FETCH_FAILED`、`SOURCE_LIMIT_EXCEEDED` |
+| `5` | 预设、本地源或 GitHub 目标不存在 | `PRESET_NOT_FOUND`、`SOURCE_NOT_FOUND`、`GUIDE_NOT_FOUND` |
+| `6` | 目标冲突、计划撞车或版本冲突 | `TARGET_CONFLICT`、`PLAN_CONFLICT`、`VERSION_CONFLICT` |
