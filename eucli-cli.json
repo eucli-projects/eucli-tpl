@@ -5,6 +5,7 @@
   "versionSource": "version.json",
   "package": {
     "windowsExecutable": "etpl.exe",
+    "linuxExecutable": "etpl",
     "include": [
       "README.md",
       "docs/README.md",

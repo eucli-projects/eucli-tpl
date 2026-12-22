@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"eucli-tpl"
 	"eucli-tpl/internal/exitcode"
 	"eucli-tpl/internal/model"
 )
@@ -26,8 +27,11 @@ const (
 	AuthSourceAnonymous      = "anonymous"
 
 	githubAPIVersion = "2022-11-28"
-	userAgent        = "eucli-tpl/0.2.0"
 )
+
+func userAgentHeader() string {
+	return "eucli-tpl/" + euclitpl.Version()
+}
 
 // TokenInfo records an ephemeral GitHub token and its origin (never persisted).
 type TokenInfo struct {
@@ -257,7 +261,7 @@ func (f *HTTPFetcher) doGetBytes(
 		return nil, "", exitcode.SourceErr("GITHUB_FETCH_FAILED", fmt.Sprintf("构造 GitHub 请求失败：%v", err), err)
 	}
 	req.Header.Set("Accept", accept)
-	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("User-Agent", userAgentHeader())
 	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
 	if tok.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+tok.Token)
