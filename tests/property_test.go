@@ -29,7 +29,7 @@ func TestPropertyGitHubValidatorsRejectTraversalAndBadSchemes(t *testing.T) {
 }
 
 func FuzzGitHubRepoAndSubPath(f *testing.F) {
-	f.Add("noelle-silva/eucli-tpl", "docs/README.md")
+	f.Add("eucli-projects/eucli-tpl", "docs/README.md")
 	f.Add("https://github.com/a/b", "../secret")
 	f.Add("a/b.git", "a\\b")
 	f.Fuzz(func(t *testing.T, repo, sub string) {

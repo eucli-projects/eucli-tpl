@@ -86,7 +86,7 @@ func helpFor(topic string) (string, bool) {
   --kind <file|dir>      本地源省略时自动探测
 
 GitHub 纯净源参数（零 git clone，私有仓自动复用本机 gh 登录态）:
-  --github <owner/repo>  GitHub 仓库标识（如 noelle-silva/templates）
+  --github <owner/repo>  GitHub 仓库标识（如 eucli-projects/templates）
   --ref <REF>            可选分支名、标签名或提交 SHA（默认仓库主分支）
   --subpath <PATH>       仓库内相对路径（--kind file 必填；--kind dir 留空表示整仓）
   --kind <file|dir>      条目类型（--github 省略时默认为 dir）
