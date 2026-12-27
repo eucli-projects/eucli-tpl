@@ -3,21 +3,26 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
-	"eucli-tpl-devtools/internal/toolutil"
+	"eucli-tpl-devtools/common/testdatagen"
+	"eucli-tpl-devtools/common/toolutil"
 )
 
 const (
-	markerFileName = ".eucli-testdata.json"
-	fixedTimestamp = "2026-12-16T00:00:00Z"
-	schemaVersion  = 2
+	markerFileName   = ".eucli-testdata.json"
+	generatorID      = "eucli-tpl/eucli-testdata-v2"
+	fixedTimestamp   = "2026-12-16T00:00:00Z"
+	schemaVersion    = 2
+	protectedEnvName = "ETPL_DATA_DIR"
 )
 
 type topicInfo struct {
@@ -137,60 +142,73 @@ type tdIndex struct {
 }
 
 func main() {
-	os.Exit(run(os.Args[1:]))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run(args []string) int {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		printHelp()
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		printHelp(stdout)
 		return 0
 	}
 	switch args[0] {
 	case "list":
-		return runList(args[1:])
+		return runList(args[1:], stdout, stderr)
 	case "generate":
-		return runGenerate(args[1:])
+		return runGenerate(args[1:], stdout, stderr)
+	case "clean":
+		return runClean(args[1:], stdout, stderr)
 	default:
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] 未知子命令 %q（可用：list / generate）\n", args[0])
+		_, _ = fmt.Fprintf(stderr, "[FAIL] 未知子命令 %q（可用：list / generate / clean）\n", args[0])
 		return 2
 	}
 }
 
-func printHelp() {
-	fmt.Print(`eucli-testdata (eucli-tpl) - 测试数据即代码生成器（v2 平级双源模型）
+func printHelp(w io.Writer) {
+	_, _ = fmt.Fprint(w, `eucli-testdata (eucli-tpl) - 测试数据即代码生成器（v2 平级双源模型）
 
 用法:
   eucli-testdata list [--json]
   eucli-testdata generate --out <DIR> [--preset minimal|showcase|stress] [--topic <T> ...]
                           [--seed N] [--count N] [--github-api-base URL] [--repo-root DIR]
                           [--append] [--reset] [--json]
+  eucli-testdata clean --out <DIR> [--repo-root DIR]
 `)
 }
 
-func runList(args []string) int {
+func runList(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	asJSON := fs.Bool("json", false, "以 JSON 输出")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stdout, "用法: eucli-testdata list [--json]")
+		fs.SetOutput(stdout)
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	if *asJSON {
 		b, _ := json.MarshalIndent(map[string]any{"topics": topicCatalog, "presets": presetCatalog}, "", "  ")
-		fmt.Println(string(b))
+		_, _ = fmt.Fprintln(stdout, string(b))
 		return 0
 	}
-	fmt.Println("可用主题（--topic）：")
+	_, _ = fmt.Fprintln(stdout, "可用主题（--topic）：")
 	for _, t := range topicCatalog {
-		fmt.Printf("  %-16s %s\n", t.Name, t.Description)
+		_, _ = fmt.Fprintf(stdout, "  %-16s %s\n", t.Name, t.Description)
 	}
-	fmt.Println("\n可用预设（--preset）：")
+	_, _ = fmt.Fprintln(stdout, "\n可用预设（--preset）：")
 	for _, p := range presetCatalog {
-		fmt.Printf("  %-16s %s [%s]\n", p.Name, p.Description, strings.Join(p.Topics, ", "))
+		_, _ = fmt.Fprintf(stdout, "  %-16s %s [%s]\n", p.Name, p.Description, strings.Join(p.Topics, ", "))
 	}
 	return 0
 }
 
-func runGenerate(args []string) int {
+func runGenerate(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	var opts generateOpts
 	var topics stringListFlag
 	fs.StringVar(&opts.outDir, "out", "", "外部输出目录（必填）")
@@ -203,22 +221,91 @@ func runGenerate(args []string) int {
 	fs.BoolVar(&opts.append, "append", false, "在既有目录中增量追加新批次")
 	fs.BoolVar(&opts.reset, "reset", false, "清空带标记的既有输出目录并重新生成")
 	fs.BoolVar(&opts.asJSON, "json", false, "以 JSON 输出摘要")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stdout, "用法: eucli-testdata generate --out <DIR> [选项]")
+		fs.SetOutput(stdout)
+		fs.PrintDefaults()
+	}
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 	opts.topics = topics
 	summary, err := generateData(opts)
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "[FAIL] %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "[FAIL] %v\n", err)
 		return 1
 	}
 	if opts.asJSON {
 		b, _ := json.MarshalIndent(summary, "", "  ")
-		fmt.Println(string(b))
+		_, _ = fmt.Fprintln(stdout, string(b))
 		return 0
 	}
-	fmt.Printf("[OK]   generated eucli-tpl v2 testdata -> %s (presets=%d)\n", summary["outDir"], summary["presetCount"])
+	_, _ = fmt.Fprintf(stdout, "[OK]   generated eucli-tpl v2 testdata -> %s (presets=%d)\n", summary["outDir"], summary["presetCount"])
 	return 0
+}
+
+func runClean(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("clean", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	outDir := fs.String("out", "", "待清理的外部输出目录（必填）")
+	repoRoot := fs.String("repo-root", "", "仓库根目录（用于防误删守卫）")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(stdout, "用法: eucli-testdata clean --out <DIR> [--repo-root DIR]")
+		fs.SetOutput(stdout)
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	cleaned, err := cleanData(*outDir, *repoRoot)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "[FAIL] %v\n", err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout, "[OK]   cleaned eucli-tpl v2 testdata -> %s\n", cleaned)
+	return 0
+}
+
+func cleanData(outDir, repoRoot string) (string, error) {
+	absOut, err := testdatagen.ValidateSafeTargetDir(outDir, repoRoot, []string{protectedEnvName})
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(absOut)
+	if err != nil {
+		return "", fmt.Errorf("待清理目录不可访问：%w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("待清理路径不是目录：%s", absOut)
+	}
+	if _, err := readOwnedMarker(filepath.Join(absOut, markerFileName)); err != nil {
+		return "", fmt.Errorf("clean 拒绝删除非本生成器管理的目录 %s：%w", absOut, err)
+	}
+	if err := toolutil.RemoveAllWithRetry(absOut); err != nil {
+		return "", err
+	}
+	return absOut, nil
+}
+
+func readOwnedMarker(markerPath string) (markerData, error) {
+	raw, err := os.ReadFile(markerPath)
+	if err != nil {
+		return markerData{}, err
+	}
+	var marker markerData
+	if err := json.Unmarshal(raw, &marker); err != nil {
+		return markerData{}, fmt.Errorf("标记文件 %s JSON 损坏: %w", markerFileName, err)
+	}
+	if marker.Generator != generatorID {
+		return markerData{}, fmt.Errorf("标记归属不匹配（generator=%q，期望 %q）", marker.Generator, generatorID)
+	}
+	return marker, nil
 }
 
 func resolveTopics(preset string, explicit []string) ([]string, error) {
@@ -267,7 +354,7 @@ func generateData(opts generateOpts) (map[string]any, error) {
 	if opts.append && opts.reset {
 		return nil, fmt.Errorf("--append 与 --reset 互斥")
 	}
-	absOut, err := toolutil.ValidateOutDir(opts.outDir, opts.repoRoot, "ETPL_DATA_DIR")
+	absOut, err := testdatagen.ValidateSafeTargetDir(opts.outDir, opts.repoRoot, []string{protectedEnvName})
 	if err != nil {
 		return nil, err
 	}
@@ -315,7 +402,7 @@ func generateData(opts generateOpts) (map[string]any, error) {
 		return nil, err
 	}
 
-	marker.Generator = "eucli-tpl/eucli-testdata-v2"
+	marker.Generator = generatorID
 	marker.Seed = opts.seed
 	marker.Count = opts.count
 	marker.Batches = append(marker.Batches, strings.Join(topics, "+"))
@@ -336,16 +423,16 @@ func generateData(opts generateOpts) (map[string]any, error) {
 func prepareOutDir(absOut, markerPath string, reset, appendMode bool) (markerData, error) {
 	var marker markerData
 	if reset {
-		if _, err := os.Stat(markerPath); err != nil {
-			return marker, fmt.Errorf("--reset 拒绝清空无 %s 标记的目录：%s", markerFileName, absOut)
+		if _, err := readOwnedMarker(markerPath); err != nil {
+			return marker, fmt.Errorf("--reset 拒绝清空无有效 %s 标记的目录：%s (%w)", markerFileName, absOut, err)
 		}
-		if err := os.RemoveAll(absOut); err != nil {
+		if err := toolutil.RemoveAllWithRetry(absOut); err != nil {
 			return marker, err
 		}
 	}
 	if appendMode {
-		if raw, err := os.ReadFile(markerPath); err == nil {
-			_ = json.Unmarshal(raw, &marker)
+		if existing, err := readOwnedMarker(markerPath); err == nil {
+			marker = existing
 		}
 	}
 	if err := os.MkdirAll(absOut, 0o755); err != nil {
@@ -598,5 +685,5 @@ func writeJSON(path string, v any) error {
 	if err := enc.Encode(v); err != nil {
 		return err
 	}
-	return os.WriteFile(path, buf.Bytes(), 0o644)
+	return toolutil.AtomicWriteFile(path, buf.Bytes(), 0o644)
 }
