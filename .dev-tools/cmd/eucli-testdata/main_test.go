@@ -7,7 +7,15 @@ import (
 	"testing"
 )
 
-func TestGeneratorDeterminismAppendResetAndOutGuard(t *testing.T) {
+func TestGeneratorDeterminismAppendResetCleanAndOutGuard(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"--help"}, &out, &errBuf); code != 0 {
+		t.Fatalf("expected --help exit 0, got %d", code)
+	}
+	if code := run([]string{"list", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("expected list --json exit 0, got %d", code)
+	}
+
 	repoDir := t.TempDir()
 	if _, err := generateData(generateOpts{outDir: "", preset: "minimal"}); err == nil {
 		t.Fatal("expected empty --out rejected")
@@ -54,7 +62,16 @@ func TestGeneratorDeterminismAppendResetAndOutGuard(t *testing.T) {
 	if _, err := generateData(generateOpts{outDir: unmarked, preset: "minimal", reset: true}); err == nil {
 		t.Fatal("expected reset refusal on unmarked dir")
 	}
+	if _, err := cleanData(unmarked, repoDir); err == nil {
+		t.Fatal("expected clean refusal on unmarked dir")
+	}
 	if _, err := generateData(generateOpts{outDir: outA, preset: "minimal", reset: true}); err != nil {
 		t.Fatalf("reset on marked dir failed: %v", err)
+	}
+	if _, err := cleanData(outA, repoDir); err != nil {
+		t.Fatalf("clean on marked dir failed: %v", err)
+	}
+	if _, err := os.Stat(outA); !os.IsNotExist(err) {
+		t.Fatalf("expected cleaned dir %s to be removed", outA)
 	}
 }

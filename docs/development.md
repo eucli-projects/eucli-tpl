@@ -13,9 +13,9 @@
 
 | 层次 | 动作名 | 覆盖内容 |
 | --- | --- | --- |
-| 静态门禁 | `verify-static` | 版本与发布清单一致、`gofmt`、`go vet`、`golangci-lint`（根仓与 `.dev-tools`）、`edm` 文档体检及 `gitleaks` 全模式密钥扫描 |
-| 单元与属性 | `verify-unit` | 核心包单元测试（含模拟 GitHub 服务器单文件/归档/鉴权/安全解包）、属性/模糊测试与 `.dev-tools` 自测 |
-| 端到端与沙箱（默认云端 CI） | `verify-e2e` / `verify-e2e-local` | `verify-e2e` 默认经 `.dev-tools/cmd/ci-route` 路由到双平台云端 CI；离线本机跑黑盒 CLI E2E、测试数据沙箱与可复现构建请用 `verify-e2e-local` |
+| 静态门禁 | `verify-static` | `gofmt` / `go build` / `go vet` / `golangci-lint`（根仓与 `.dev-tools`）、`gitleaks` 三模式脱敏密钥扫描、`edm` 一跳文档体检、`verify-ssot`、`verify-lint-baseline`、`verify-timeout-baseline`（`AP-01`）及 `verify-test-system`（含 `SIZE-01`、`CI-01`/`CI-02` 与 `TPL-01`） |
+| 单元与契约 | `verify-unit` | 核心包单元测试（含模拟 GitHub 服务器单文件/归档/鉴权/安全解包）、CLI 版本/发布清单契约测试、属性/模糊测试与 `.dev-tools` 全套自测 |
+| 实机与沙箱（默认云端 CI） | `verify-instances` / `verify-instances-local` | `verify-instances` 默认经 `.dev-tools/cmd/ci-route` 路由到双平台云端 CI；离线本机跑黑盒 CLI E2E、隔离探针、测试数据沙箱消费、可复现构建、性能基准与按仓占位入口请用 `verify-instances-local` |
 | 快速闭环（本机秒跑） | `verify-fast` | `verify-static` + `verify-unit` |
 | 全量交付验收（默认云端 CI） | `verify-all` / `verify-all-local` | `verify-all` 默认经 `ci-route` 接管/触发云端双平台 CI（未推送时明确拦截提示）；离线本机全量运行请用 `verify-all-local` |
 
@@ -23,16 +23,16 @@
 
 - **正式可复现编译（Windows）**：`go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o dist/etpl.exe ./cmd/etpl`
 - **正式可复现编译（Linux）**：`CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o dist/etpl ./cmd/etpl`
-- **Linux 统一动作执行器**：`./.dev-tools/run-action.sh verify-fast`（离线全量 `./.dev-tools/run-action.sh verify-all-local`；已推送分支直接 `verify-all` 路由云端 CI）
+- **跨平台统一动作执行器**：`go -C .dev-tools run ./cmd/run-actions --root .. verify-fast`（离线全量 `verify-all-local`；已推送分支直接 `verify-all` 路由云端 CI）
 - **单元测试与黑盒 E2E**：`go test -count=1 ./...`
 - **性能基准采样**：`go test -run NONE -bench . -benchmem ./tests/...`
-- **文档一跳与严格体检（直调）**：`edm check --strict .`（对应 `eucli-run.json` 的 `doc-check` 动作；`verify-static-lint` 亦默认执行 `edm check --mode source --strict`）
+- **文档一跳与严格体检（直调）**：`edm check --mode source --strict .`（对应 `eucli-run.json` 的 `doc-check` 与 `atom-doc-check` 动作）
 - **测试数据生成清单**：`go -C .dev-tools run ./cmd/eucli-testdata list`
 
 ## 跨平台与云端 CI
 
 - 本工具支持 Windows（`windows-x86_64`）与 Linux（`linux-x86_64` / `linux-aarch64`）三平台运行与构建；数据目录文件锁与目标路径合法性校验在非 Windows 上采用 `flock` 与 POSIX 路径规则。
-- 仓库通过 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)（配置 `paths-ignore: ['**/*.md']`，纯文档改动跳过重型 CI）在 GitHub Actions 运行 `ubuntu-latest` + `windows-latest` 双平台全量验证（含 `golangci-lint`、`gitleaks`、SHA-256 校验安装的最新版 `edm`、Go 竞态单测、属性测试、E2E、测试数据沙箱与可复现构建），并在通过后构建三平台正式二进制；独立文档门禁 [`.github/workflows/doc-check.yml`](../.github/workflows/doc-check.yml) 调用 `eucli-projects/eucli-doc-manager/.github/workflows/reusable-doc-check.yml@main` 守护每次推送与 PR。
+- 仓库通过 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)（忽略仓内非内嵌 `**/*.md`，但放行内嵌进二进制的 `docs/*.md`）在 GitHub Actions 运行 `ubuntu-latest` + `windows-latest` 双平台全量验证（统一经 `run-actions` 执行 `verify-all-local`，叠加 Linux 竞态单测），并在通过后构建三平台正式二进制；独立文档门禁 [`.github/workflows/doc-check.yml`](../.github/workflows/doc-check.yml) 调用 `eucli-projects/eucli-doc-manager/.github/workflows/reusable-doc-check.yml@main` 守护每次推送与 PR。
 - 查看云端 CI 请使用低频命令：`eucli-run run eucli-tpl ci-status` 或 `eucli-run run eucli-tpl ci-watch -- <run-id>`。
 
 ## 发布（Release）

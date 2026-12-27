@@ -26,7 +26,8 @@ const (
 	AuthSourceGHCLI          = "gh-cli"
 	AuthSourceAnonymous      = "anonymous"
 
-	githubAPIVersion = "2022-11-28"
+	githubAPIVersion          = "2022-11-28"
+	defaultGHAuthProbeTimeout = 4 * time.Second
 )
 
 func userAgentHeader() string {
@@ -58,12 +59,16 @@ type Fetcher interface {
 
 // AutoTokenResolver checks GITHUB_TOKEN -> GH_TOKEN -> optional `gh auth token` -> anonymous.
 type AutoTokenResolver struct {
-	GHCommand string
+	GHCommand    string
+	ProbeTimeout time.Duration
 }
 
 // NewAutoTokenResolver returns the default zero-storage credential probe.
 func NewAutoTokenResolver() *AutoTokenResolver {
-	return &AutoTokenResolver{GHCommand: "gh"}
+	return &AutoTokenResolver{
+		GHCommand:    "gh",
+		ProbeTimeout: defaultGHAuthProbeTimeout,
+	}
 }
 
 // Resolve inspects environment tokens first, then optionally queries local `gh auth token`.
@@ -82,9 +87,15 @@ func (r *AutoTokenResolver) Resolve(ctx context.Context) TokenInfo {
 	if _, err := exec.LookPath(ghBin); err != nil {
 		return TokenInfo{Source: AuthSourceAnonymous}
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	probeTimeout := r.ProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = defaultGHAuthProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(probeCtx, ghBin, "auth", "token").Output()
+	cmd := exec.CommandContext(probeCtx, ghBin, "auth", "token")
+	cmd.Env = append(os.Environ(), "GH_NO_UPDATE_NOTIFIER=1", "GH_PROMPT_DISABLED=1")
+	out, err := cmd.Output()
 	if err != nil {
 		return TokenInfo{Source: AuthSourceAnonymous}
 	}
