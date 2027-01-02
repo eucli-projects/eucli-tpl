@@ -1,4 +1,5 @@
 /dist/
+.ci-logs/
 /etpl.exe
 /etpl
 *.test

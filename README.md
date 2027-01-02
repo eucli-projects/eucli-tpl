@@ -41,7 +41,8 @@
 | --- | --- | --- |
 | [共享支撑底座 (`common/`)](.dev-tools/common/README.md) | 零依赖公共支撑：自隔离会话、进程树回收、零污染守卫、造数路径守卫与 CI 路由 | 维护或扩展仓库级验证原子时 |
 | [跨平台动作执行器 (`run-actions`)](.dev-tools/cmd/run-actions/README.md) | 按 `eucli-run.json` 顺序编排薄封装动作并带循环调用栈保护 | 维护分层验证入口时 |
-| [云端 CI 路由器 (`ci-route`)](.dev-tools/cmd/ci-route/README.md) | 将 `verify-all` / `verify-instances` 默认路由云端 CI 并保留 `*-local` 兜底 | 排查云端验证路由或离线兜底时 |
+| [云端 CI 路由器 (`ci-route`)](.dev-tools/cmd/ci-route/README.md) | 将 `verify-all` / `verify-instances` 默认路由云端 CI（跑完自动归档日志）并保留 `*-local` 兜底 | 排查云端验证路由或离线兜底时 |
+| [云端日志滚动档案 (`ci-logs`)](.dev-tools/cmd/ci-logs/README.md) | 增量拉取最近 100 次云端测试与发版完整日志、作业耗时与汇总索引，自适应单仓/多分支空间落点并自带局部忽略 | 定期复盘云端耗时瓶颈、偶发抖动与历史失败根因时 |
 | [测试数据生成器 (`eucli-testdata`)](.dev-tools/cmd/eucli-testdata/README.md) | 确定性外部目录业务测试数据生成器（`list` / `generate` / `clean`） | 准备双源/冲突/坏源/压力隔离样本时 |
 | [动作编排清单 (`eucli-run.json`)](eucli-run.json) | 底层验证原子与分层组合编排（`verify-fast` / `verify-all` / `*-local` / `ci-*`） | 执行本地构建、测试或云端 CI 路由验收时 |
 | [发布通道清单 (`eucli-cli.json`)](eucli-cli.json) | `eucli-cli` 跨平台打包与版本校验清单 | 本地打包或核对发版产物清单时 |
